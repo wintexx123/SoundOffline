@@ -1,0 +1,353 @@
+import Foundation
+import AVFoundation
+import UIKit
+
+@MainActor
+final class LibraryStore: ObservableObject {
+    @Published var tracks: [Track] = []
+    @Published var playlists: [Playlist] = []
+    @Published var isImporting: Bool = false
+
+    private let fileManager = FileManager.default
+
+    var documentsURL: URL {
+        fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    var tracksDirectory: URL {
+        documentsURL.appendingPathComponent("Tracks", isDirectory: true)
+    }
+
+    var artworksDirectory: URL {
+        documentsURL.appendingPathComponent("Artworks", isDirectory: true)
+    }
+
+    private var tracksIndexURL: URL {
+        documentsURL.appendingPathComponent("tracks.json")
+    }
+
+    private var playlistsIndexURL: URL {
+        documentsURL.appendingPathComponent("playlists.json")
+    }
+
+    private static let supportedExtensions: Set<String> = [
+        "mp3", "m4a", "aac", "wav", "flac", "aiff", "caf", "opus", "ogg"
+    ]
+
+    init() {
+        ensureDirectories()
+        load()
+        Task {
+            await scanDocumentsRootForNewFiles()
+        }
+    }
+
+    private func ensureDirectories() {
+        try? fileManager.createDirectory(at: tracksDirectory, withIntermediateDirectories: true)
+        try? fileManager.createDirectory(at: artworksDirectory, withIntermediateDirectories: true)
+    }
+
+    func trackFileURL(for track: Track) -> URL? {
+        guard let fileName = track.fileName, !fileName.isEmpty else { return nil }
+        return tracksDirectory.appendingPathComponent(fileName)
+    }
+
+    func artworkImage(for track: Track) -> UIImage? {
+        guard let artName = track.artworkFileName else { return nil }
+        let url = artworksDirectory.appendingPathComponent(artName)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return UIImage(data: data)
+    }
+
+    func tracks(in playlist: Playlist) -> [Track] {
+        let map = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
+        return playlist.trackIDs.compactMap { map[$0] }
+    }
+
+    // MARK: - Persistence
+
+    func load() {
+        if let data = try? Data(contentsOf: tracksIndexURL),
+           let decoded = try? JSONDecoder().decode([Track].self, from: data) {
+            self.tracks = decoded
+        }
+        if let data = try? Data(contentsOf: playlistsIndexURL),
+           let decoded = try? JSONDecoder().decode([Playlist].self, from: data) {
+            self.playlists = decoded
+        }
+    }
+
+    func save() {
+        if let data = try? JSONEncoder().encode(tracks) {
+            try? data.write(to: tracksIndexURL, options: .atomic)
+        }
+        if let data = try? JSONEncoder().encode(playlists) {
+            try? data.write(to: playlistsIndexURL, options: .atomic)
+        }
+    }
+
+    func updateWaveform(_ samples: [Float], for trackID: UUID) {
+        guard let index = tracks.firstIndex(where: { $0.id == trackID }) else { return }
+        tracks[index].waveformSamples = samples
+        save()
+    }
+
+    // MARK: - SoundCloud Sync Merging
+
+    func upsertSoundCloudTrack(_ incoming: Track) -> Track {
+        if let scID = incoming.soundcloudID,
+           let idx = tracks.firstIndex(where: { $0.soundcloudID == scID }) {
+            tracks[idx].title = incoming.title
+            tracks[idx].artist = incoming.artist
+            tracks[idx].duration = incoming.duration
+            tracks[idx].artworkURL = incoming.artworkURL ?? tracks[idx].artworkURL
+            tracks[idx].transcodingURL = incoming.transcodingURL ?? tracks[idx].transcodingURL
+            return tracks[idx]
+        }
+        tracks.append(incoming)
+        return incoming
+    }
+
+    func markTrackDownloaded(_ trackID: UUID, audioData: Data, fileExtension: String = "mp3", artworkData: Data?) {
+        guard let idx = tracks.firstIndex(where: { $0.id == trackID }) else { return }
+        let fileName = "\(trackID.uuidString).\(fileExtension)"
+        let destURL = tracksDirectory.appendingPathComponent(fileName)
+        do {
+            try audioData.write(to: destURL, options: .atomic)
+            tracks[idx].fileName = fileName
+        } catch {
+            return
+        }
+
+        if let artworkData, let image = UIImage(data: artworkData), let jpeg = image.jpegData(compressionQuality: 0.82) {
+            let artName = "\(trackID.uuidString).jpg"
+            let artURL = artworksDirectory.appendingPathComponent(artName)
+            try? jpeg.write(to: artURL, options: .atomic)
+            tracks[idx].artworkFileName = artName
+        }
+        save()
+    }
+
+    func upsertSoundCloudPlaylist(name: String, tracks playlistTracks: [Track]) {
+        let syncedIDs = playlistTracks.map { upsertSoundCloudTrack($0).id }
+        if let idx = playlists.firstIndex(where: { $0.name == name }) {
+            playlists[idx].trackIDs = syncedIDs
+        } else {
+            playlists.append(Playlist(name: name, trackIDs: syncedIDs))
+        }
+        save()
+    }
+
+    // MARK: - Import from Files / Folders / Finder
+
+    func importURLs(_ urls: [URL], intoPlaylistNamed playlistName: String? = nil) async -> Int {
+        isImporting = true
+        defer { isImporting = false }
+
+        var importedTrackIDs: [UUID] = []
+
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+
+            var isDir: ObjCBool = false
+            if fileManager.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                let folderTracks = await importDirectory(url)
+                importedTrackIDs.append(contentsOf: folderTracks)
+            } else if let trackID = await importSingleFile(url) {
+                importedTrackIDs.append(trackID)
+            }
+        }
+
+        if let name = playlistName, !importedTrackIDs.isEmpty {
+            let playlist = Playlist(name: name, trackIDs: importedTrackIDs)
+            playlists.insert(playlist, at: 0)
+        }
+
+        save()
+        return importedTrackIDs.count
+    }
+
+    private func importDirectory(_ folderURL: URL) async -> [UUID] {
+        guard let enumerator = fileManager.enumerator(
+            at: folderURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        var fileURLs: [URL] = []
+        while let item = enumerator.nextObject() as? URL {
+            let ext = item.pathExtension.lowercased()
+            if Self.supportedExtensions.contains(ext) {
+                fileURLs.append(item)
+            }
+        }
+
+        var ids: [UUID] = []
+        for fileURL in fileURLs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            if let id = await importSingleFile(fileURL) {
+                ids.append(id)
+            }
+        }
+        return ids
+    }
+
+    func scanDocumentsRootForNewFiles() async {
+        guard let contents = try? fileManager.contentsOfDirectory(
+            at: documentsURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let audioFiles = contents.filter { Self.supportedExtensions.contains($0.pathExtension.lowercased()) }
+        guard !audioFiles.isEmpty else { return }
+
+        for fileURL in audioFiles {
+            _ = await importSingleFile(fileURL, moveInsteadOfCopy: true)
+        }
+        save()
+    }
+
+    @discardableResult
+    func importSingleFile(
+        _ sourceURL: URL,
+        moveInsteadOfCopy: Bool = false,
+        overrideTitle: String? = nil,
+        overrideArtist: String? = nil,
+        overrideArtworkData: Data? = nil
+    ) async -> UUID? {
+        let ext = sourceURL.pathExtension.lowercased()
+        guard Self.supportedExtensions.contains(ext) else { return nil }
+
+        let trackID = UUID()
+        let destFileName = "\(trackID.uuidString).\(ext)"
+        let destURL = tracksDirectory.appendingPathComponent(destFileName)
+
+        do {
+            if moveInsteadOfCopy {
+                try fileManager.moveItem(at: sourceURL, to: destURL)
+            } else {
+                try fileManager.copyItem(at: sourceURL, to: destURL)
+            }
+        } catch {
+            return nil
+        }
+
+        let extracted = await extractMetadata(from: destURL, fallbackName: sourceURL.deletingPathExtension().lastPathComponent)
+
+        var artworkFileName: String?
+        if let artData = overrideArtworkData ?? extracted.artworkData {
+            let artName = "\(trackID.uuidString).jpg"
+            let artURL = artworksDirectory.appendingPathComponent(artName)
+            if let image = UIImage(data: artData), let jpeg = image.jpegData(compressionQuality: 0.82) {
+                try? jpeg.write(to: artURL, options: .atomic)
+                artworkFileName = artName
+            }
+        }
+
+        let track = Track(
+            id: trackID,
+            title: (overrideTitle?.isEmpty == false ? overrideTitle! : extracted.title),
+            artist: (overrideArtist?.isEmpty == false ? overrideArtist! : extracted.artist),
+            fileName: destFileName,
+            artworkFileName: artworkFileName,
+            duration: extracted.duration
+        )
+
+        tracks.insert(track, at: 0)
+        return trackID
+    }
+
+    private func extractMetadata(from url: URL, fallbackName: String) async -> (title: String, artist: String, duration: TimeInterval, artworkData: Data?) {
+        let asset = AVURLAsset(url: url)
+        var title = fallbackName
+        var artist = "SoundCloud / Local"
+        var duration: TimeInterval = 0
+        var artworkData: Data?
+
+        if let cmDuration = try? await asset.load(.duration) {
+            let sec = CMTimeGetSeconds(cmDuration)
+            if sec.isFinite && sec > 0 {
+                duration = sec
+            }
+        }
+
+        if let metadata = try? await asset.load(.commonMetadata) {
+            for item in metadata {
+                guard let key = item.commonKey else { continue }
+                switch key {
+                case .commonKeyTitle:
+                    if let val = try? await item.load(.stringValue), !val.isEmpty {
+                        title = val
+                    }
+                case .commonKeyArtist:
+                    if let val = try? await item.load(.stringValue), !val.isEmpty {
+                        artist = val
+                    }
+                case .commonKeyArtwork:
+                    if let data = try? await item.load(.dataValue) {
+                        artworkData = data
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        if artist == "SoundCloud / Local", title.contains(" - ") {
+            let parts = title.components(separatedBy: " - ")
+            if parts.count >= 2 {
+                artist = parts[0].trimmingCharacters(in: .whitespaces)
+                title = parts.dropFirst().joined(separator: " - ").trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        return (title, artist, duration, artworkData)
+    }
+
+    // MARK: - Track & Playlist Management
+
+    func deleteTrack(_ track: Track) {
+        if let fileURL = trackFileURL(for: track) {
+            try? fileManager.removeItem(at: fileURL)
+        }
+        if let art = track.artworkFileName {
+            try? fileManager.removeItem(at: artworksDirectory.appendingPathComponent(art))
+        }
+        tracks.removeAll { $0.id == track.id }
+        for i in playlists.indices {
+            playlists[i].trackIDs.removeAll { $0 == track.id }
+        }
+        save()
+    }
+
+    func createPlaylist(name: String, initialTrack: Track? = nil) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let ids = initialTrack.map { [$0.id] } ?? []
+        let playlist = Playlist(name: trimmed, trackIDs: ids)
+        playlists.insert(playlist, at: 0)
+        save()
+    }
+
+    func deletePlaylist(_ playlist: Playlist) {
+        playlists.removeAll { $0.id == playlist.id }
+        save()
+    }
+
+    func addTrack(_ track: Track, to playlist: Playlist) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlist.id }) else { return }
+        if !playlists[idx].trackIDs.contains(track.id) {
+            playlists[idx].trackIDs.append(track.id)
+            save()
+        }
+    }
+
+    func removeTrack(at offsets: IndexSet, from playlist: Playlist) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlist.id }) else { return }
+        playlists[idx].trackIDs.remove(atOffsets: offsets)
+        save()
+    }
+}

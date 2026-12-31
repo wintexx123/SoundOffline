@@ -1,0 +1,49 @@
+import Foundation
+
+struct Track: Identifiable, Codable, Equatable, Hashable {
+    let id: UUID
+    var title: String
+    var artist: String
+    var fileName: String?
+    var artworkFileName: String?
+    var artworkURL: String?
+    var soundcloudID: Int?
+    var transcodingURL: String?
+    var duration: TimeInterval
+    var dateAdded: Date
+    var waveformSamples: [Float]?
+
+    var isDownloadedOffline: Bool {
+        guard let fileName, !fileName.isEmpty else { return false }
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Tracks", isDirectory: true)
+            .appendingPathComponent(fileName)
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        artist: String = "Неизвестный исполнитель",
+        fileName: String? = nil,
+        artworkFileName: String? = nil,
+        artworkURL: String? = nil,
+        soundcloudID: Int? = nil,
+        transcodingURL: String? = nil,
+        duration: TimeInterval = 0,
+        dateAdded: Date = Date(),
+        waveformSamples: [Float]? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.fileName = fileName
+        self.artworkFileName = artworkFileName
+        self.artworkURL = artworkURL
+        self.soundcloudID = soundcloudID
+        self.transcodingURL = transcodingURL
+        self.duration = duration
+        self.dateAdded = dateAdded
+        self.waveformSamples = waveformSamples
+    }
+}
