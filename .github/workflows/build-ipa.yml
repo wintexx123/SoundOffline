@@ -19,7 +19,7 @@ jobs:
             -target SoundOffline \
             -configuration Release \
             -sdk iphoneos \
-            -derivedDataPath build \
+            CONFIGURATION_BUILD_DIR="$PWD/build/out" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -28,7 +28,7 @@ jobs:
       - name: Package IPA
         run: |
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/SoundOffline.app Payload/
+          cp -R build/out/SoundOffline.app Payload/
           zip -r SoundOffline.ipa Payload
 
       - name: Upload SoundOffline.ipa
