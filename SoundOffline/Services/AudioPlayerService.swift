@@ -315,7 +315,7 @@ final class AudioPlayerService: ObservableObject {
 
     // MARK: - Waveform Generation
 
-    static func placeholderWaveform(seed: String, barCount: Int = 68) -> [Float] {
+    nonisolated static func placeholderWaveform(seed: String, barCount: Int = 68) -> [Float] {
         var hash = seed.hashValue
         return (0..<barCount).map { i in
             hash = hash &* 6364136223846793005 &+ i
@@ -324,7 +324,7 @@ final class AudioPlayerService: ObservableObject {
         }
     }
 
-    static func generateWaveform(from url: URL, barCount: Int = 68) async -> [Float] {
+    nonisolated static func generateWaveform(from url: URL, barCount: Int = 68) async -> [Float] {
         await Task.detached(priority: .utility) {
             let asset = AVURLAsset(url: url)
             guard let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first,
