@@ -26,6 +26,7 @@ enum SoundCloudDownloadError: LocalizedError {
 @MainActor
 final class SoundCloudDownloader: ObservableObject {
     @Published var isDownloading = false
+    @Published var downloadingTrackIDs: Set<UUID> = []
     @Published var statusMessage = ""
     @Published var batchProgress: Double = 0
     @Published var username: String {
@@ -74,72 +75,125 @@ final class SoundCloudDownloader: ObservableObject {
         self.oauthToken = cleaned
         self.username = (meJSON["username"] as? String) ?? "SoundCloud User"
 
-        // 1. Sync Likes (Мои треки)
+        // 1. Sync Likes (Мои треки) — preserve exact SoundCloud order
         statusMessage = "Загружаем «Мои треки»..."
-        var nextLikesURL: String? = "https://api-v2.soundcloud.com/users/\(userID)/likes?limit=50&client_id=\(cid)"
+        var nextLikesURL: String? = "https://api-v2.soundcloud.com/users/\(userID)/track_likes?limit=50&client_id=\(cid)"
         var page = 0
-        while let urlStr = nextLikesURL, let url = URL(string: appendClientID(urlStr, cid: cid)), page < 10 {
+        var syncedLikeTracks: [Track] = []
+
+        while let urlStr = nextLikesURL, let url = URL(string: appendClientID(urlStr, cid: cid)), page < 12 {
             page += 1
-            let data = try await authorizedGet(url: url, token: cleaned)
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { break }
+            guard let data = try? await authorizedGet(url: url, token: cleaned),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { break }
             let collection = (json["collection"] as? [[String: Any]]) ?? []
             for item in collection {
-                if let trackDict = item["track"] as? [String: Any],
-                   let track = parseTrack(from: trackDict) {
-                    _ = library.upsertSoundCloudTrack(track)
+                let trackDict = (item["track"] as? [String: Any]) ?? item
+                if let track = parseTrack(from: trackDict) {
+                    syncedLikeTracks.append(track)
                 }
             }
             nextLikesURL = json["next_href"] as? String
         }
 
-        // 2. Sync Playlists (Плейлисты)
-        statusMessage = "Загружаем «Плейлисты»..."
-        if let playlistsURL = URL(string: "https://api-v2.soundcloud.com/users/\(userID)/playlists?limit=50&client_id=\(cid)") {
-            let pData = try await authorizedGet(url: playlistsURL, token: cleaned)
-            if let pJSON = try JSONSerialization.jsonObject(with: pData) as? [String: Any],
-               let collection = pJSON["collection"] as? [[String: Any]] {
-                for pl in collection {
-                    let title = (pl["title"] as? String) ?? "Плейлист"
-                    let rawTracks = (pl["tracks"] as? [[String: Any]]) ?? []
-                    let parsed = rawTracks.compactMap { parseTrack(from: $0) }
-                    if !parsed.isEmpty {
-                        library.upsertSoundCloudPlaylist(name: title, tracks: parsed)
+        // Fallback to /likes if /track_likes returned empty
+        if syncedLikeTracks.isEmpty {
+            var fallbackURL: String? = "https://api-v2.soundcloud.com/users/\(userID)/likes?limit=50&client_id=\(cid)"
+            var fbPage = 0
+            while let urlStr = fallbackURL, let url = URL(string: appendClientID(urlStr, cid: cid)), fbPage < 10 {
+                fbPage += 1
+                guard let data = try? await authorizedGet(url: url, token: cleaned),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { break }
+                let collection = (json["collection"] as? [[String: Any]]) ?? []
+                for item in collection {
+                    if let trackDict = item["track"] as? [String: Any],
+                       let track = parseTrack(from: trackDict) {
+                        syncedLikeTracks.append(track)
                     }
+                }
+                fallbackURL = json["next_href"] as? String
+            }
+        }
+
+        for track in syncedLikeTracks {
+            _ = library.upsertSoundCloudTrack(track)
+        }
+
+        // 2. Sync Created & Saved Playlists (Плейлисты)
+        statusMessage = "Загружаем «Плейлисты»..."
+        var rawPlaylists: [[String: Any]] = []
+
+        if let playlistsURL = URL(string: "https://api-v2.soundcloud.com/users/\(userID)/playlists?limit=50&client_id=\(cid)"),
+           let pData = try? await authorizedGet(url: playlistsURL, token: cleaned),
+           let pJSON = try? JSONSerialization.jsonObject(with: pData) as? [String: Any],
+           let collection = pJSON["collection"] as? [[String: Any]] {
+            rawPlaylists.append(contentsOf: collection)
+        }
+
+        if let libURL = URL(string: "https://api-v2.soundcloud.com/me/library/all?limit=50&client_id=\(cid)"),
+           let lData = try? await authorizedGet(url: libURL, token: cleaned),
+           let lJSON = try? JSONSerialization.jsonObject(with: lData) as? [String: Any],
+           let collection = lJSON["collection"] as? [[String: Any]] {
+            for entry in collection {
+                if let pl = (entry["playlist"] as? [String: Any]) {
+                    rawPlaylists.append(pl)
                 }
             }
         }
 
+        var seenPlaylistIDs = Set<Int>()
+        for pl in rawPlaylists {
+            if let pid = pl["id"] as? Int {
+                if seenPlaylistIDs.contains(pid) { continue }
+                seenPlaylistIDs.insert(pid)
+            }
+            let title = (pl["title"] as? String) ?? "Плейлист"
+            let rawTracks = (pl["tracks"] as? [[String: Any]]) ?? []
+            let hydrated = await hydratePlaylistTracks(rawTracks: rawTracks, cid: cid, token: cleaned)
+            if !hydrated.isEmpty {
+                library.upsertSoundCloudPlaylist(name: title, tracks: hydrated)
+            }
+        }
+
         library.save()
-        statusMessage = "Синхронизировано! Нажми «Скачать всё в оффлайн»."
+        statusMessage = "Синхронизировано!"
     }
 
-    // MARK: - Download All / Single Track Offline (No 250MB limit)
+    private func hydratePlaylistTracks(rawTracks: [[String: Any]], cid: String, token: String) async -> [Track] {
+        var parsedByID: [Int: Track] = [:]
+        var orderedIDs: [Int] = []
+        var missingIDs: [Int] = []
 
-    func downloadAllOffline(tracks: [Track], library: LibraryStore) async {
-        let pending = tracks.filter { !$0.isDownloadedOffline && $0.transcodingURL != nil }
-        guard !pending.isEmpty else {
-            statusMessage = "Все треки уже сохранены оффлайн!"
-            return
+        for raw in rawTracks {
+            guard let scID = raw["id"] as? Int else { continue }
+            orderedIDs.append(scID)
+            if let track = parseTrack(from: raw) {
+                parsedByID[scID] = track
+            } else {
+                missingIDs.append(scID)
+            }
         }
 
-        isDownloading = true
-        batchProgress = 0
-        defer { isDownloading = false }
-
-        let total = pending.count
-        var doneCount = 0
-
-        for track in pending {
-            statusMessage = "Скачивание \(doneCount + 1)/\(total): \(track.title)"
-            try? await downloadSingleSyncedTrack(track, library: library)
-            doneCount += 1
-            batchProgress = Double(doneCount) / Double(total)
+        // Batch-fetch stub track IDs in chunks of 40
+        let chunkSize = 40
+        for start in stride(from: 0, to: missingIDs.count, by: chunkSize) {
+            let chunk = Array(missingIDs[start..<min(missingIDs.count, start + chunkSize)])
+            let idsParam = chunk.map(String.init).joined(separator: ",")
+            guard let url = URL(string: "https://api-v2.soundcloud.com/tracks?ids=\(idsParam)&client_id=\(cid)"),
+                  let data = try? await authorizedGet(url: url, token: token),
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { continue }
+            for dict in arr {
+                if let track = parseTrack(from: dict), let scID = track.soundcloudID {
+                    parsedByID[scID] = track
+                }
+            }
         }
 
-        statusMessage = "Готово! Сохранено оффлайн: \(doneCount) треков."
+        return orderedIDs.compactMap { parsedByID[$0] }
     }
 
-    func downloadSingleSyncedTrack(_ track: Track, library: LibraryStore) async throws {
+    // MARK: - Resolve Live Stream URL (for instant online playback before offline download)
+
+    func resolveStreamURL(for track: Track) async throws -> URL {
         guard let transcodingURLStr = track.transcodingURL else {
             throw SoundCloudDownloadError.trackNotStreamable
         }
@@ -148,21 +202,123 @@ final class SoundCloudDownloader: ObservableObject {
         guard let metaURL = URL(string: "\(transcodingURLStr)\(sep)client_id=\(cid)") else {
             throw SoundCloudDownloadError.downloadFailed
         }
-
         let metaData = try await authorizedGet(url: metaURL, token: oauthToken)
         guard let metaJSON = try JSONSerialization.jsonObject(with: metaData) as? [String: Any],
               let streamStr = metaJSON["url"] as? String,
               let streamURL = URL(string: streamStr) else {
             throw SoundCloudDownloadError.downloadFailed
         }
+        return streamURL
+    }
 
-        let (audioData, _) = try await URLSession.shared.data(from: streamURL)
+    // MARK: - Download Single Track Offline (Supports both Progressive MP3 and HLS .m3u8!)
+
+    func downloadSingleSyncedTrack(_ track: Track, library: LibraryStore) async throws {
+        if downloadingTrackIDs.contains(track.id) { return }
+        downloadingTrackIDs.insert(track.id)
+        defer { downloadingTrackIDs.remove(track.id) }
+
+        let streamURL = try await resolveStreamURL(for: track)
+        let (firstData, response) = try await URLSession.shared.data(from: streamURL)
+
+        let mimeType = (response as? HTTPURLResponse)?.mimeType?.lowercased() ?? ""
+        let textPreview = String(data: firstData.prefix(64), encoding: .utf8) ?? ""
+        let isHLS = textPreview.hasPrefix("#EXTM3U") || streamURL.pathExtension.lowercased() == "m3u8" || mimeType.contains("mpegurl")
+
+        let finalAudioData: Data
+        let fileExt: String
+
+        if isHLS, let playlistText = String(data: firstData, encoding: .utf8) {
+            let result = try await downloadHLSSegments(playlistText: playlistText, baseURL: streamURL)
+            finalAudioData = result.data
+            fileExt = result.ext
+        } else {
+            finalAudioData = firstData
+            fileExt = mimeType.contains("mp4") ? "m4a" : "mp3"
+        }
+
+        guard finalAudioData.count > 1024 else {
+            throw SoundCloudDownloadError.downloadFailed
+        }
+
         var artData: Data?
         if let artStr = track.artworkURL, let artURL = URL(string: artStr) {
             artData = try? await URLSession.shared.data(from: artURL).0
         }
 
-        library.markTrackDownloaded(track.id, audioData: audioData, fileExtension: "mp3", artworkData: artData)
+        library.markTrackDownloaded(track.id, audioData: finalAudioData, fileExtension: fileExt, artworkData: artData)
+    }
+
+    private func downloadHLSSegments(playlistText: String, baseURL: URL) async throws -> (data: Data, ext: String) {
+        let lines = playlistText.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var initURL: URL?
+        var segmentURLs: [URL] = []
+
+        for line in lines {
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXT-X-MAP:") {
+                if let uriRange = line.range(of: #"URI="([^"]+)""#, options: .regularExpression) {
+                    let uriPart = String(line[uriRange])
+                        .replacingOccurrences(of: "URI=\"", with: "")
+                        .replacingOccurrences(of: "\"", with: "")
+                    initURL = URL(string: uriPart, relativeTo: baseURL)?.absoluteURL
+                }
+            } else if !line.hasPrefix("#") {
+                if let segURL = URL(string: line, relativeTo: baseURL)?.absoluteURL {
+                    segmentURLs.append(segURL)
+                }
+            }
+        }
+
+        guard !segmentURLs.isEmpty else {
+            throw SoundCloudDownloadError.downloadFailed
+        }
+
+        // Handle nested master playlist if first segment is another .m3u8
+        if segmentURLs.count <= 4 && segmentURLs[0].path.lowercased().contains(".m3u8") {
+            let (subData, _) = try await URLSession.shared.data(from: segmentURLs[0])
+            if let subText = String(data: subData, encoding: .utf8), subText.hasPrefix("#EXTM3U") {
+                return try await downloadHLSSegments(playlistText: subText, baseURL: segmentURLs[0])
+            }
+        }
+
+        var combined = Data()
+        var ext = "mp3"
+
+        if let initURL {
+            ext = "m4a"
+            let (initData, _) = try await URLSession.shared.data(from: initURL)
+            combined.append(initData)
+        } else if segmentURLs[0].path.lowercased().contains(".m4s") || segmentURLs[0].path.lowercased().contains(".mp4") {
+            ext = "m4a"
+        }
+
+        // Download segments concurrently in batches of 6 preserving exact order
+        let batchSize = 6
+        for start in stride(from: 0, to: segmentURLs.count, by: batchSize) {
+            let end = min(segmentURLs.count, start + batchSize)
+            let slice = Array(segmentURLs[start..<end])
+
+            let chunks = try await withThrowingTaskGroup(of: (Int, Data).self) { group -> [Data] in
+                for (offset, url) in slice.enumerated() {
+                    group.addTask {
+                        let (segData, _) = try await URLSession.shared.data(from: url)
+                        return (offset, segData)
+                    }
+                }
+                var ordered = Array(repeating: Data(), count: slice.count)
+                for try await (idx, segData) in group {
+                    ordered[idx] = segData
+                }
+                return ordered
+            }
+
+            for chunk in chunks {
+                combined.append(chunk)
+            }
+        }
+
+        return (combined, ext)
     }
 
     // MARK: - Download by Single SoundCloud URL
@@ -221,16 +377,33 @@ final class SoundCloudDownloader: ObservableObject {
         let user = json["user"] as? [String: Any]
         let artist = (user?["username"] as? String) ?? "SoundCloud"
         let durationMs = (json["duration"] as? Double) ?? 0
-        let artworkURL = (json["artwork_url"] as? String)?.replacingOccurrences(of: "-large", with: "-t500x500")
+        let rawArt = (json["artwork_url"] as? String) ?? (user?["avatar_url"] as? String)
+        let artworkURL = rawArt?.replacingOccurrences(of: "-large", with: "-t500x500")
 
         var transcodingURL: String?
         if let media = json["media"] as? [String: Any],
            let transcodings = media["transcodings"] as? [[String: Any]] {
+            // 1. Progressive MP3
             let progressive = transcodings.first {
                 let fmt = $0["format"] as? [String: Any]
                 return (fmt?["protocol"] as? String) == "progressive"
             }
-            transcodingURL = (progressive?["url"] as? String) ?? (transcodings.first?["url"] as? String)
+            // 2. HLS MP3 (audio/mpeg)
+            let hlsMP3 = transcodings.first {
+                let fmt = $0["format"] as? [String: Any]
+                let proto = (fmt?["protocol"] as? String) ?? ""
+                let mime = (fmt?["mime_type"] as? String) ?? ""
+                return proto == "hls" && mime.contains("audio/mpeg")
+            }
+            // 3. Any non-encrypted stream
+            let fallback = transcodings.first {
+                let fmt = $0["format"] as? [String: Any]
+                let proto = (fmt?["protocol"] as? String) ?? ""
+                return !proto.contains("encrypted")
+            }
+            transcodingURL = (progressive?["url"] as? String)
+                ?? (hlsMP3?["url"] as? String)
+                ?? (fallback?["url"] as? String)
         }
 
         return Track(

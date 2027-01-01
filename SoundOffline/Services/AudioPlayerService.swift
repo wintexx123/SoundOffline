@@ -19,22 +19,34 @@ enum RepeatMode: CaseIterable {
 
 @MainActor
 final class AudioPlayerService: ObservableObject {
+    static let waveformBarCount = 140
+
     @Published var currentTrack: Track?
     @Published var isPlaying: Bool = false
+    @Published var isBuffering: Bool = false
     @Published var currentTime: TimeInterval = 0
     @Published var duration: TimeInterval = 0
     @Published var isShuffleEnabled: Bool = false
     @Published var repeatMode: RepeatMode = .off
     @Published var queue: [Track] = []
-    @Published var currentWaveform: [Float] = Array(repeating: 0.35, count: 68)
+    @Published var currentWaveform: [Float] = Array(repeating: 0.35, count: 140)
     @Published var showFullPlayer: Bool = false
 
     weak var libraryStore: LibraryStore?
+    weak var soundCloud: SoundCloudDownloader?
 
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var originalQueue: [Track] = []
+    private var isSeekingInFlight: Bool = false
+    private var activeSeekID: Int = 0
+    private var streamTask: Task<Void, Never>?
+
+    var effectiveDuration: TimeInterval {
+        if duration > 0 { return duration }
+        return currentTrack?.duration ?? 0
+    }
 
     init() {
         setupAudioSession()
@@ -106,7 +118,7 @@ final class AudioPlayerService: ObservableObject {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
-            MPMediaItemPropertyPlaybackDuration: duration > 0 ? duration : track.duration,
+            MPMediaItemPropertyPlaybackDuration: effectiveDuration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
@@ -122,13 +134,14 @@ final class AudioPlayerService: ObservableObject {
     // MARK: - Playback Controls
 
     func play(track: Track, in contextQueue: [Track]) {
-        originalQueue = contextQueue
+        let validQueue = contextQueue.isEmpty ? [track] : contextQueue
+        originalQueue = validQueue
         if isShuffleEnabled {
-            var remaining = contextQueue.filter { $0.id != track.id }
+            var remaining = validQueue.filter { $0.id != track.id }
             remaining.shuffle()
             queue = [track] + remaining
         } else {
-            queue = contextQueue
+            queue = validQueue
         }
         startTrack(track)
     }
@@ -144,37 +157,77 @@ final class AudioPlayerService: ObservableObject {
     }
 
     private func startTrack(_ track: Track) {
-        guard let library = libraryStore,
-              let fileURL = library.trackFileURL(for: track),
-              FileManager.default.fileExists(atPath: fileURL.path) else { return }
-
+        streamTask?.cancel()
         cleanupPlayerObservers()
 
-        currentTrack = track
-        currentTime = 0
-        duration = track.duration
+        // Always fetch latest Track snapshot from LibraryStore (in case it was just downloaded)
+        let latestTrack = libraryStore?.tracks.first(where: { $0.id == track.id }) ?? track
 
-        if let cached = track.waveformSamples, !cached.isEmpty {
+        currentTrack = latestTrack
+        currentTime = 0
+        duration = latestTrack.duration
+        isSeekingInFlight = false
+
+        if let cached = latestTrack.waveformSamples, cached.count == Self.waveformBarCount {
             currentWaveform = cached
         } else {
-            currentWaveform = Self.placeholderWaveform(seed: track.id.uuidString)
+            currentWaveform = Self.placeholderWaveform(seed: latestTrack.id.uuidString, barCount: Self.waveformBarCount)
+        }
+
+        // 1. Prefer offline local file if present
+        if let library = libraryStore,
+           let localURL = library.trackFileURL(for: latestTrack),
+           FileManager.default.fileExists(atPath: localURL.path) {
+            isBuffering = false
+            launchAVPlayer(with: localURL, for: latestTrack, isLocalFile: true)
+            return
+        }
+
+        // 2. Otherwise stream online immediately via SoundCloud API
+        guard let sc = soundCloud, latestTrack.transcodingURL != nil else {
+            isPlaying = false
+            isBuffering = false
+            return
+        }
+
+        isBuffering = true
+        isPlaying = true
+        streamTask = Task {
+            do {
+                let remoteURL = try await sc.resolveStreamURL(for: latestTrack)
+                guard !Task.isCancelled else { return }
+                self.isBuffering = false
+                self.launchAVPlayer(with: remoteURL, for: latestTrack, isLocalFile: false)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isBuffering = false
+                self.isPlaying = false
+            }
+        }
+    }
+
+    private func launchAVPlayer(with url: URL, for track: Track, isLocalFile: Bool) {
+        if isLocalFile, let library = libraryStore, (track.waveformSamples?.count != Self.waveformBarCount) {
             Task {
-                let bars = await Self.generateWaveform(from: fileURL, barCount: 68)
-                self.currentWaveform = bars
+                let bars = await Self.generateWaveform(from: url, barCount: Self.waveformBarCount)
+                if self.currentTrack?.id == track.id {
+                    self.currentWaveform = bars
+                }
                 library.updateWaveform(bars, for: track.id)
             }
         }
 
-        let item = AVPlayerItem(url: fileURL)
+        let item = AVPlayerItem(url: url)
         let newPlayer = AVPlayer(playerItem: item)
+        newPlayer.automaticallyWaitsToMinimizeStalling = !isLocalFile
         self.player = newPlayer
 
-        let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
         timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.isSeekingInFlight else { return }
                 let sec = CMTimeGetSeconds(cmTime)
-                if sec.isFinite {
+                if sec.isFinite && sec >= 0 {
                     self.currentTime = sec
                 }
                 if let itemDur = self.player?.currentItem?.duration {
@@ -211,6 +264,7 @@ final class AudioPlayerService: ObservableObject {
             endObserver = nil
         }
         player?.pause()
+        player = nil
     }
 
     func togglePlayPause() {
@@ -222,34 +276,55 @@ final class AudioPlayerService: ObservableObject {
     }
 
     func pause() {
+        streamTask?.cancel()
+        isBuffering = false
         player?.pause()
         isPlaying = false
         updateNowPlayingInfo()
     }
 
     func resume() {
-        guard player != nil else {
+        guard let player else {
             if let track = currentTrack {
                 startTrack(track)
             }
             return
         }
-        player?.play()
+        player.play()
         isPlaying = true
         updateNowPlayingInfo()
     }
 
     func seek(to seconds: TimeInterval) {
-        let clamped = max(0, min(seconds, duration))
-        let cmTime = CMTime(seconds: clamped, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-        player?.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
+        let totalDur = effectiveDuration
+        guard totalDur > 0 else { return }
+        let clamped = max(0, min(seconds, totalDur))
         currentTime = clamped
-        updateNowPlayingInfo()
+
+        guard let player else { return }
+        activeSeekID += 1
+        let thisSeekID = activeSeekID
+        isSeekingInFlight = true
+
+        let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.activeSeekID == thisSeekID {
+                    self.isSeekingInFlight = false
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
     }
 
     func seek(progress: Double) {
-        let target = max(0, min(1, progress)) * duration
+        let target = max(0, min(1, progress)) * effectiveDuration
         seek(to: target)
+    }
+
+    func skip(by deltaSeconds: TimeInterval) {
+        seek(to: currentTime + deltaSeconds)
     }
 
     func next() {
@@ -315,16 +390,24 @@ final class AudioPlayerService: ObservableObject {
 
     // MARK: - Waveform Generation
 
-    nonisolated static func placeholderWaveform(seed: String, barCount: Int = 68) -> [Float] {
-        var hash = seed.hashValue
+    nonisolated static func placeholderWaveform(seed: String, barCount: Int = 140) -> [Float] {
+        var state: UInt64 = 1469598103934665603
+        for byte in seed.utf8 {
+            state ^= UInt64(byte)
+            state &*= 1099511628211
+        }
         return (0..<barCount).map { i in
-            hash = hash &* 6364136223846793005 &+ i
-            let normalized = Float(abs(hash % 75) + 20) / 100.0
-            return min(1.0, max(0.15, normalized))
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            let rand = Float((state >> 33) % 100) / 100.0
+            // SoundCloud-like natural envelope (quieter intro/outro, energetic body)
+            let pos = Float(i) / Float(max(1, barCount - 1))
+            let envelope = sin(pos * .pi * 0.92 + 0.12) * 0.35 + 0.65
+            let val = (0.28 + rand * 0.72) * envelope
+            return min(1.0, max(0.14, val))
         }
     }
 
-    nonisolated static func generateWaveform(from url: URL, barCount: Int = 68) async -> [Float] {
+    nonisolated static func generateWaveform(from url: URL, barCount: Int = 140) async -> [Float] {
         await Task.detached(priority: .utility) {
             let asset = AVURLAsset(url: url)
             guard let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first,
@@ -360,7 +443,7 @@ final class AudioPlayerService: ObservableObject {
                 let sampleCount = length / MemoryLayout<Int16>.size
                 data.withUnsafeBytes { rawBuffer in
                     let samples = rawBuffer.bindMemory(to: Int16.self)
-                    let strideSize = max(1, sampleCount / 16)
+                    let strideSize = max(1, sampleCount / 24)
                     var peak: Float = 0
                     for i in stride(from: 0, to: sampleCount, by: strideSize) {
                         let amp = abs(Float(samples[i])) / Float(Int16.max)
@@ -388,7 +471,7 @@ final class AudioPlayerService: ObservableObject {
 
             let maxBar = bars.max() ?? 1.0
             if maxBar > 0 {
-                bars = bars.map { max(0.12, min(1.0, $0 / maxBar)) }
+                bars = bars.map { max(0.14, min(1.0, pow($0 / maxBar, 0.78))) }
             }
             return bars
         }.value

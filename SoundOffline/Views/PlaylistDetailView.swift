@@ -96,7 +96,13 @@ struct PlaylistDetailView: View {
                                     TrackRowView(
                                         track: track,
                                         onTap: {
-                                            player.play(track: track, in: playlistTracks)
+                                            if player.currentTrack?.id == track.id {
+                                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                                    player.showFullPlayer = true
+                                                }
+                                            } else {
+                                                player.play(track: track, in: playlistTracks)
+                                            }
                                         },
                                         onAddToPlaylist: {
                                             trackForPlaylist = track

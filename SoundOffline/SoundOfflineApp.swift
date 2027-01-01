@@ -31,6 +31,7 @@ struct SoundOfflineApp: App {
                 .preferredColorScheme(.dark)
                 .onAppear {
                     player.libraryStore = library
+                    player.soundCloud = soundcloud
                 }
         }
     }

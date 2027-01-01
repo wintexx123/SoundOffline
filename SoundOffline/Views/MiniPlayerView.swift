@@ -4,12 +4,18 @@ struct MiniPlayerView: View {
     @EnvironmentObject var player: AudioPlayerService
     @EnvironmentObject var library: LibraryStore
 
+    private var activeTrack: Track? {
+        guard let current = player.currentTrack else { return nil }
+        return library.tracks.first(where: { $0.id == current.id }) ?? current
+    }
+
     var body: some View {
-        if let track = player.currentTrack {
+        if let track = activeTrack {
             VStack(spacing: 0) {
                 // SoundCloud thin orange progress line
                 GeometryReader { geo in
-                    let progress = player.duration > 0 ? min(1, player.currentTime / player.duration) : 0
+                    let dur = player.effectiveDuration
+                    let progress = dur > 0 ? min(1, max(0, player.currentTime / dur)) : 0
                     ZStack(alignment: .leading) {
                         Rectangle()
                             .fill(SCTheme.divider)
@@ -18,7 +24,7 @@ struct MiniPlayerView: View {
                             .frame(width: geo.size.width * progress)
                     }
                 }
-                .frame(height: 2)
+                .frame(height: 2.5)
 
                 HStack(spacing: 12) {
                     TrackArtworkView(track: track, size: 42, cornerRadius: 4)
@@ -28,10 +34,17 @@ struct MiniPlayerView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.white)
                             .lineLimit(1)
-                        Text(track.artist)
-                            .font(.system(size: 12))
-                            .foregroundColor(SCTheme.textSecondary)
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            if track.isDownloadedOffline {
+                                Circle()
+                                    .fill(SCTheme.orange)
+                                    .frame(width: 5, height: 5)
+                            }
+                            Text(track.artist)
+                                .font(.system(size: 12))
+                                .foregroundColor(SCTheme.textSecondary)
+                                .lineLimit(1)
+                        }
                     }
 
                     Spacer()
@@ -39,10 +52,16 @@ struct MiniPlayerView: View {
                     Button {
                         player.togglePlayPause()
                     } label: {
-                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 20))
-                            .foregroundColor(.white)
-                            .frame(width: 36, height: 36)
+                        if player.isBuffering {
+                            ProgressView()
+                                .tint(SCTheme.orange)
+                                .frame(width: 36, height: 36)
+                        } else {
+                            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 20))
+                                .foregroundColor(.white)
+                                .frame(width: 36, height: 36)
+                        }
                     }
 
                     Button {
@@ -59,8 +78,24 @@ struct MiniPlayerView: View {
                 .background(SCTheme.surface)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    player.showFullPlayer = true
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        player.showFullPlayer = true
+                    }
                 }
+                .gesture(
+                    DragGesture(minimumDistance: 16)
+                        .onEnded { val in
+                            if val.translation.height < -25 {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                    player.showFullPlayer = true
+                                }
+                            } else if val.translation.width < -50 {
+                                player.next()
+                            } else if val.translation.width > 50 {
+                                player.previous()
+                            }
+                        }
+                )
             }
         }
     }

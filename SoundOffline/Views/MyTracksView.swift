@@ -6,14 +6,20 @@ struct MyTracksView: View {
     @EnvironmentObject var soundcloud: SoundCloudDownloader
 
     @State private var searchText = ""
+    @State private var onlyOffline = false
     @State private var showImportSheet = false
     @State private var showTokenSheet = false
     @State private var trackForPlaylist: Track?
 
+    private var offlineCount: Int {
+        library.tracks.filter { $0.isDownloadedOffline }.count
+    }
+
     private var filteredTracks: [Track] {
+        let base = onlyOffline ? library.tracks.filter { $0.isDownloadedOffline } : library.tracks
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return library.tracks }
-        return library.tracks.filter {
+        guard !q.isEmpty else { return base }
+        return base.filter {
             $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q)
         }
     }
@@ -46,16 +52,39 @@ struct MyTracksView: View {
                         .cornerRadius(8)
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
-                        .padding(.bottom, 14)
+                        .padding(.bottom, 10)
+
+                        // Filter Chips: All Tracks vs Offline Only
+                        if !library.tracks.isEmpty {
+                            HStack(spacing: 8) {
+                                FilterChipButton(
+                                    title: "Все (\(library.tracks.count))",
+                                    isSelected: !onlyOffline
+                                ) {
+                                    onlyOffline = false
+                                }
+
+                                FilterChipButton(
+                                    title: "Оффлайн (\(offlineCount))",
+                                    icon: "arrow.down.circle.fill",
+                                    isSelected: onlyOffline
+                                ) {
+                                    onlyOffline = true
+                                }
+
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 12)
+                        }
 
                         // SoundCloud-style header action buttons
-                        let playableTracks = filteredTracks.filter { $0.isDownloadedOffline }
-                        if !playableTracks.isEmpty {
+                        if !filteredTracks.isEmpty {
                             HStack(spacing: 12) {
                                 Button {
-                                    if let first = playableTracks.first {
+                                    if let first = filteredTracks.first {
                                         player.isShuffleEnabled = false
-                                        player.play(track: first, in: playableTracks)
+                                        player.play(track: first, in: filteredTracks)
                                     }
                                 } label: {
                                     HStack(spacing: 8) {
@@ -71,7 +100,7 @@ struct MyTracksView: View {
                                 }
 
                                 Button {
-                                    player.playShuffled(tracks: playableTracks)
+                                    player.playShuffled(tracks: filteredTracks)
                                 } label: {
                                     HStack(spacing: 8) {
                                         Image(systemName: "shuffle")
@@ -86,18 +115,20 @@ struct MyTracksView: View {
                                 }
                             }
                             .padding(.horizontal, 16)
-                            .padding(.bottom, 16)
+                            .padding(.bottom, 14)
                         }
 
                         if filteredTracks.isEmpty {
                             VStack(spacing: 14) {
-                                Image(systemName: "waveform.circle")
+                                Image(systemName: onlyOffline ? "arrow.down.circle" : "waveform.circle")
                                     .font(.system(size: 56))
                                     .foregroundColor(SCTheme.orange.opacity(0.8))
-                                Text(library.tracks.isEmpty ? "Пока нет треков" : "Ничего не найдено")
+                                Text(onlyOffline ? "Нет скачанных треков" : (library.tracks.isEmpty ? "Пока нет треков" : "Ничего не найдено"))
                                     .font(.system(size: 18, weight: .bold))
                                     .foregroundColor(.white)
-                                Text("Войди по SoundCloud токену, чтобы загрузить свои лайки и плейлисты в оффлайн")
+                                Text(onlyOffline
+                                     ? "Нажми стрелку справа от любого трека во вкладке «Все», чтобы сохранить его в оффлайн"
+                                     : "Войди по SoundCloud токену, чтобы загрузить свои лайки и плейлисты")
                                     .font(.system(size: 14))
                                     .foregroundColor(SCTheme.textSecondary)
                                     .multilineTextAlignment(.center)
@@ -125,18 +156,12 @@ struct MyTracksView: View {
                                     TrackRowView(
                                         track: track,
                                         onTap: {
-                                            if track.isDownloadedOffline {
-                                                let offlineQueue = filteredTracks.filter { $0.isDownloadedOffline }
-                                                player.play(track: track, in: offlineQueue)
-                                            } else {
-                                                Task {
-                                                    try? await soundcloud.downloadSingleSyncedTrack(track, library: library)
-                                                    if let updated = library.tracks.first(where: { $0.id == track.id }),
-                                                       updated.isDownloadedOffline {
-                                                        let offlineQueue = library.tracks.filter { $0.isDownloadedOffline }
-                                                        player.play(track: updated, in: offlineQueue)
-                                                    }
+                                            if player.currentTrack?.id == track.id {
+                                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                                    player.showFullPlayer = true
                                                 }
+                                            } else {
+                                                player.play(track: track, in: filteredTracks)
                                             }
                                         },
                                         onAddToPlaylist: {
@@ -186,6 +211,31 @@ struct MyTracksView: View {
             .sheet(item: $trackForPlaylist) { track in
                 AddToPlaylistSheet(track: track)
             }
+        }
+    }
+}
+
+private struct FilterChipButton: View {
+    let title: String
+    var icon: String? = nil
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 12))
+                }
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(isSelected ? SCTheme.orange : SCTheme.surface)
+            .foregroundColor(isSelected ? .white : SCTheme.textSecondary)
+            .cornerRadius(16)
         }
     }
 }

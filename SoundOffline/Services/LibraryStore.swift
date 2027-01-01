@@ -323,6 +323,16 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
+    func removeOfflineCopy(for track: Track) {
+        if let fileURL = trackFileURL(for: track) {
+            try? fileManager.removeItem(at: fileURL)
+        }
+        if let idx = tracks.firstIndex(where: { $0.id == track.id }) {
+            tracks[idx].fileName = nil
+            save()
+        }
+    }
+
     func createPlaylist(name: String, initialTrack: Track? = nil) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
