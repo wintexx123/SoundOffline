@@ -18,20 +18,37 @@ enum RepeatMode: CaseIterable {
 }
 
 @MainActor
+final class PlaybackTimeTracker: ObservableObject {
+    @Published var currentTime: TimeInterval = 0
+    @Published var duration: TimeInterval = 0
+}
+
+@MainActor
 final class AudioPlayerService: NSObject, ObservableObject, AVAudioPlayerDelegate {
     static let waveformBarCount = 140
+
+    /// Dedicated high-frequency progress publisher so 600+ track list rows NEVER re-render on time ticks!
+    let timeTracker = PlaybackTimeTracker()
 
     @Published var currentTrack: Track?
     @Published var isPlaying: Bool = false
     @Published var isBuffering: Bool = false
-    @Published var currentTime: TimeInterval = 0
-    @Published var duration: TimeInterval = 0
     @Published var isShuffleEnabled: Bool = false
     @Published var repeatMode: RepeatMode = .off
     @Published var queue: [Track] = []
     @Published var currentWaveform: [Float] = Array(repeating: 0.35, count: 140)
     @Published var showFullPlayer: Bool = false
     @Published var playbackError: String?
+
+    var currentTime: TimeInterval {
+        get { timeTracker.currentTime }
+        set { timeTracker.currentTime = newValue }
+    }
+
+    var duration: TimeInterval {
+        get { timeTracker.duration }
+        set { timeTracker.duration = newValue }
+    }
 
     weak var libraryStore: LibraryStore?
     weak var soundCloud: SoundCloudDownloader?
@@ -242,12 +259,12 @@ final class AudioPlayerService: NSObject, ObservableObject, AVAudioPlayerDelegat
 
     private func startLocalTimer() {
         localTimer?.invalidate()
-        localTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        localTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let ap = self.localAudioPlayer else { return }
-                self.currentTime = ap.currentTime
-                if ap.duration > 0 {
-                    self.duration = ap.duration
+                self.timeTracker.currentTime = ap.currentTime
+                if ap.duration > 0 && abs(self.timeTracker.duration - ap.duration) > 0.05 {
+                    self.timeTracker.duration = ap.duration
                 }
             }
         }
@@ -265,18 +282,18 @@ final class AudioPlayerService: NSObject, ObservableObject, AVAudioPlayerDelegat
         newPlayer.automaticallyWaitsToMinimizeStalling = !isLocalFile
         self.streamPlayer = newPlayer
 
-        let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
+        let interval = CMTime(seconds: 0.08, preferredTimescale: 600)
         timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
             Task { @MainActor in
                 guard let self, !self.isSeekingInFlight else { return }
                 let sec = CMTimeGetSeconds(cmTime)
                 if sec.isFinite && sec >= 0 {
-                    self.currentTime = sec
+                    self.timeTracker.currentTime = sec
                 }
                 if let itemDur = self.streamPlayer?.currentItem?.duration {
                     let durSec = CMTimeGetSeconds(itemDur)
-                    if durSec.isFinite && durSec > 0 {
-                        self.duration = durSec
+                    if durSec.isFinite && durSec > 0 && abs(self.timeTracker.duration - durSec) > 0.05 {
+                        self.timeTracker.duration = durSec
                     }
                 }
                 if self.streamPlayer?.currentItem?.status == .failed {

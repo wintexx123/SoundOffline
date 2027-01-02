@@ -12,19 +12,8 @@ struct MiniPlayerView: View {
     var body: some View {
         if let track = activeTrack {
             VStack(spacing: 0) {
-                // SoundCloud thin orange progress line
-                GeometryReader { geo in
-                    let dur = player.effectiveDuration
-                    let progress = dur > 0 ? min(1, max(0, player.currentTime / dur)) : 0
-                    ZStack(alignment: .leading) {
-                        Rectangle()
-                            .fill(SCTheme.divider)
-                        Rectangle()
-                            .fill(SCTheme.orange)
-                            .frame(width: geo.size.width * progress)
-                    }
-                }
-                .frame(height: 2.5)
+                // SoundCloud thin progress line (isolated observer so row artwork/labels never re-render on ticks)
+                MiniPlayerProgressLine(tracker: player.timeTracker, fallbackDuration: track.duration)
 
                 HStack(spacing: 12) {
                     TrackArtworkView(track: track, size: 42, cornerRadius: 4)
@@ -98,5 +87,25 @@ struct MiniPlayerView: View {
                 )
             }
         }
+    }
+}
+
+private struct MiniPlayerProgressLine: View {
+    @ObservedObject var tracker: PlaybackTimeTracker
+    let fallbackDuration: TimeInterval
+
+    var body: some View {
+        GeometryReader { geo in
+            let dur = tracker.duration > 0 ? tracker.duration : fallbackDuration
+            let progress = dur > 0 ? min(1, max(0, tracker.currentTime / dur)) : 0
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(SCTheme.divider)
+                Rectangle()
+                    .fill(SCTheme.orange)
+                    .frame(width: geo.size.width * progress)
+            }
+        }
+        .frame(height: 2.5)
     }
 }

@@ -15,16 +15,11 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
     var dateAdded: Date
     var waveformSamples: [Float]?
 
+    /// O(1) memory check (zero disk stat() syscalls during scrolling!).
+    /// Integrity of `fileName` is verified once on launch by `LibraryStore.sanitizeCorruptedDownloads()`.
     var isDownloadedOffline: Bool {
         guard let fileName, !fileName.isEmpty else { return false }
-        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Tracks", isDirectory: true)
-            .appendingPathComponent(fileName)
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? NSNumber else {
-            return false
-        }
-        return size.intValue >= 24_000
+        return true
     }
 
     init(

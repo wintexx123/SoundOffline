@@ -237,14 +237,12 @@ struct FullPlayerView: View {
                             .padding(.horizontal, 22)
                             .padding(.bottom, 14)
 
-                            // SoundCloud Gliding Mirrored Waveform + Quick Scrubber
-                            WaveformView(
-                                samples: player.currentWaveform,
-                                currentTime: player.currentTime,
-                                duration: player.effectiveDuration
-                            ) { newProgress in
-                                player.seek(progress: newProgress)
-                            }
+                            // SoundCloud Gliding Mirrored Waveform + Quick Scrubber (isolated high-FPS observer)
+                            LiveWaveformContainer(
+                                player: player,
+                                tracker: player.timeTracker,
+                                fallbackDuration: track.duration
+                            )
                             .padding(.horizontal, 18)
                             .padding(.bottom, 20)
 
@@ -341,6 +339,23 @@ struct FullPlayerView: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct LiveWaveformContainer: View {
+    @ObservedObject var player: AudioPlayerService
+    @ObservedObject var tracker: PlaybackTimeTracker
+    let fallbackDuration: TimeInterval
+
+    var body: some View {
+        let effectiveDur = tracker.duration > 0 ? tracker.duration : fallbackDuration
+        WaveformView(
+            samples: player.currentWaveform,
+            currentTime: tracker.currentTime,
+            duration: effectiveDur
+        ) { newProgress in
+            player.seek(progress: newProgress)
         }
     }
 }

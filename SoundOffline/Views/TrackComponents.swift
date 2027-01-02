@@ -6,27 +6,61 @@ struct TrackArtworkView: View {
     var size: CGFloat = 52
     var cornerRadius: CGFloat = 4
 
+    @State private var loadedRemoteImage: UIImage?
+
     var body: some View {
         Group {
-            if let image = library.artworkImage(for: track) {
+            if let image = library.artworkImage(for: track) ?? loadedRemoteImage {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
-            } else if let urlStr = track.artworkURL, let url = URL(string: urlStr) {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let img):
-                        img.resizable().scaledToFill()
-                    default:
-                        placeholderView
-                    }
-                }
             } else {
                 placeholderView
+                    .task(id: track.artworkURL) {
+                        await loadRemoteThumbnailIfNeeded()
+                    }
             }
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+
+    private func loadRemoteThumbnailIfNeeded() async {
+        guard track.artworkFileName == nil,
+              let rawURLStr = track.artworkURL,
+              !rawURLStr.isEmpty else { return }
+        // Use official SoundCloud -t300x300 cover for list rows (<= 90pt) with fallback to rawURLStr
+        let fastURLStr = size <= 90
+            ? rawURLStr.replacingOccurrences(of: "-t500x500", with: "-t300x300")
+            : rawURLStr
+        if let existing = library.artworkImage(for: track) {
+            loadedRemoteImage = existing
+            return
+        }
+
+        var fetchedData: Data?
+        if let fastURL = URL(string: fastURLStr),
+           let (d, resp) = try? await URLSession.shared.data(from: fastURL),
+           (resp as? HTTPURLResponse)?.statusCode == 200 {
+            fetchedData = d
+        } else if fastURLStr != rawURLStr,
+                  let origURL = URL(string: rawURLStr),
+                  let (d, resp) = try? await URLSession.shared.data(from: origURL),
+                  (resp as? HTTPURLResponse)?.statusCode == 200 {
+            fetchedData = d
+        }
+        guard let data = fetchedData, !Task.isCancelled else { return }
+
+        let decoded: UIImage? = await Task.detached(priority: .utility) {
+            guard let img = UIImage(data: data) else { return nil }
+            let px = max(120, min(500, size * 2.5))
+            return img.preparingThumbnail(of: CGSize(width: px, height: px)) ?? img
+        }.value
+
+        if let decoded, !Task.isCancelled {
+            library.cacheRemoteArtwork(decoded, for: rawURLStr)
+            loadedRemoteImage = decoded
+        }
     }
 
     private var placeholderView: some View {

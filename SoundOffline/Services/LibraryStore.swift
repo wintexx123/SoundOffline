@@ -9,6 +9,12 @@ final class LibraryStore: ObservableObject {
     @Published var isImporting: Bool = false
 
     private let fileManager = FileManager.default
+    private let artworkCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 350
+        return cache
+    }()
+    private let saveQueue = DispatchQueue(label: "com.soundoffline.library.save", qos: .utility)
 
     var documentsURL: URL {
         fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -54,10 +60,25 @@ final class LibraryStore: ObservableObject {
     }
 
     func artworkImage(for track: Track) -> UIImage? {
-        guard let artName = track.artworkFileName else { return nil }
-        let url = artworksDirectory.appendingPathComponent(artName)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return UIImage(data: data)
+        if let artName = track.artworkFileName, !artName.isEmpty {
+            let key = artName as NSString
+            if let cached = artworkCache.object(forKey: key) {
+                return cached
+            }
+            let url = artworksDirectory.appendingPathComponent(artName)
+            if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
+                artworkCache.setObject(img, forKey: key)
+                return img
+            }
+        }
+        if let urlStr = track.artworkURL, let cachedRemote = artworkCache.object(forKey: urlStr as NSString) {
+            return cachedRemote
+        }
+        return nil
+    }
+
+    func cacheRemoteArtwork(_ image: UIImage, for urlString: String) {
+        artworkCache.setObject(image, forKey: urlString as NSString)
     }
 
     func tracks(in playlist: Playlist) -> [Track] {
@@ -118,11 +139,17 @@ final class LibraryStore: ObservableObject {
     }
 
     func save() {
-        if let data = try? JSONEncoder().encode(tracks) {
-            try? data.write(to: tracksIndexURL, options: .atomic)
-        }
-        if let data = try? JSONEncoder().encode(playlists) {
-            try? data.write(to: playlistsIndexURL, options: .atomic)
+        let tracksSnapshot = tracks
+        let playlistsSnapshot = playlists
+        let tURL = tracksIndexURL
+        let pURL = playlistsIndexURL
+        saveQueue.async {
+            if let data = try? JSONEncoder().encode(tracksSnapshot) {
+                try? data.write(to: tURL, options: .atomic)
+            }
+            if let data = try? JSONEncoder().encode(playlistsSnapshot) {
+                try? data.write(to: pURL, options: .atomic)
+            }
         }
     }
 
@@ -231,6 +258,7 @@ final class LibraryStore: ObservableObject {
             let artName = "\(trackID.uuidString).jpg"
             let artURL = artworksDirectory.appendingPathComponent(artName)
             try? jpeg.write(to: artURL, options: .atomic)
+            artworkCache.setObject(image, forKey: artName as NSString)
             tracks[idx].artworkFileName = artName
         }
         save()
@@ -471,6 +499,7 @@ final class LibraryStore: ObservableObject {
             try? fileManager.removeItem(at: fileURL)
         }
         if let art = track.artworkFileName {
+            artworkCache.removeObject(forKey: art as NSString)
             try? fileManager.removeItem(at: artworksDirectory.appendingPathComponent(art))
         }
         tracks.removeAll { $0.id == track.id }
