@@ -279,11 +279,11 @@ struct FullPlayerView: View {
 
                                         if player.isBuffering {
                                             ProgressView()
-                                                .tint(.white)
+                                                .tint(SCTheme.onAccent)
                                         } else {
                                             Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                                                 .font(.system(size: 27, weight: .bold))
-                                                .foregroundColor(.white)
+                                                .foregroundColor(SCTheme.onAccent)
                                                 .offset(x: player.isPlaying ? 0 : 2)
                                         }
                                     }

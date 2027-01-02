@@ -5,6 +5,7 @@ struct SoundOfflineApp: App {
     @StateObject private var library = LibraryStore()
     @StateObject private var player = AudioPlayerService()
     @StateObject private var soundcloud = SoundCloudDownloader()
+    @StateObject private var themeManager = ThemeManager.shared
 
     init() {
         let tabBarAppearance = UITabBarAppearance()
@@ -15,7 +16,7 @@ struct SoundOfflineApp: App {
 
         let navAppearance = UINavigationBarAppearance()
         navAppearance.configureWithOpaqueBackground()
-        navAppearance.backgroundColor = UIColor(red: 0.067, green: 0.067, blue: 0.067, alpha: 1.0)
+        navAppearance.backgroundColor = UIColor(red: 0.06, green: 0.06, blue: 0.06, alpha: 1.0)
         navAppearance.titleTextAttributes = [.foregroundColor: UIColor.white]
         navAppearance.largeTitleTextAttributes = [.foregroundColor: UIColor.white]
         UINavigationBar.appearance().standardAppearance = navAppearance
@@ -28,6 +29,7 @@ struct SoundOfflineApp: App {
                 .environmentObject(library)
                 .environmentObject(player)
                 .environmentObject(soundcloud)
+                .environmentObject(themeManager)
                 .preferredColorScheme(.dark)
                 .onAppear {
                     player.libraryStore = library

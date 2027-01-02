@@ -191,41 +191,71 @@ final class SoundCloudDownloader: ObservableObject {
     private func syncByUserID(_ userID: Int, token: String?, library: LibraryStore) async throws -> Int {
         let cid = try await ensureClientID()
 
-        // 1. Sync Likes (Мои треки)
+        // 1. Sync Likes (Мои треки) — bypass SoundCloud CDN cache + try live /me/track_likes first when token is active
         statusMessage = "Загружаем «Мои треки»..."
+        var rawLikeTrackDicts: [[String: Any]] = []
+        var seenLikeSCIDs = Set<Int>()
+
+        if let validToken = token, !validToken.isEmpty,
+           let meLikesURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/me/track_likes?limit=50&client_id=\(cid)")),
+           let meData = try? await strictOAuthGet(url: meLikesURL, token: validToken),
+           let meJSON = try? JSONSerialization.jsonObject(with: meData) as? [String: Any],
+           let meCol = meJSON["collection"] as? [[String: Any]] {
+            for item in meCol {
+                let trackDict = (item["track"] as? [String: Any]) ?? item
+                if let scID = trackDict["id"] as? Int, !seenLikeSCIDs.contains(scID) {
+                    seenLikeSCIDs.insert(scID)
+                    rawLikeTrackDicts.append(trackDict)
+                }
+            }
+        }
+
         var nextLikesURL: String? = "https://api-v2.soundcloud.com/users/\(userID)/track_likes?limit=50&client_id=\(cid)"
         var page = 0
-        var syncedLikeTracks: [Track] = []
 
-        while let urlStr = nextLikesURL, let url = URL(string: appendClientID(urlStr, cid: cid)), page < 12 {
+        while let urlStr = nextLikesURL,
+              let url = URL(string: withCacheBuster(appendClientID(urlStr, cid: cid))),
+              page < 12 {
             page += 1
-            guard let data = try? await apiGet(url: url, token: token),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { break }
+            let data: Data
+            if page == 1 && rawLikeTrackDicts.isEmpty {
+                // Page 1 must NOT fail silently — throw real error if offline / blocked
+                data = try await apiGet(url: url, token: token)
+            } else {
+                guard let pageData = try? await apiGet(url: url, token: token) else { break }
+                data = pageData
+            }
+
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { break }
             let collection = (json["collection"] as? [[String: Any]]) ?? []
             for item in collection {
                 let trackDict = (item["track"] as? [String: Any]) ?? item
-                if let track = parseTrack(from: trackDict) {
-                    syncedLikeTracks.append(track)
+                if let scID = trackDict["id"] as? Int {
+                    if !seenLikeSCIDs.contains(scID) {
+                        seenLikeSCIDs.insert(scID)
+                        rawLikeTrackDicts.append(trackDict)
+                    }
                 }
             }
             nextLikesURL = json["next_href"] as? String
         }
 
-        let newlyAddedCount = library.mergeSyncedLikes(syncedLikeTracks)
+        let syncedLikeTracks = await hydratePlaylistTracks(rawTracks: rawLikeTrackDicts, cid: cid)
+        var newlyAddedCount = library.mergeSyncedLikes(syncedLikeTracks)
 
-        // 2. Sync Playlists (Плейлисты)
+        // 2. Sync Playlists (Плейлисты) — also with CDN cache-buster
         statusMessage = "Загружаем «Плейлисты»..."
         var rawPlaylists: [[String: Any]] = []
 
-        if let playlistsURL = URL(string: "https://api-v2.soundcloud.com/users/\(userID)/playlists?limit=50&client_id=\(cid)"),
+        if let playlistsURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/users/\(userID)/playlists?limit=50&client_id=\(cid)")),
            let pData = try? await apiGet(url: playlistsURL, token: token),
            let pJSON = try? JSONSerialization.jsonObject(with: pData) as? [String: Any],
            let collection = pJSON["collection"] as? [[String: Any]] {
             rawPlaylists.append(contentsOf: collection)
         }
 
-        if let validToken = token,
-           let libURL = URL(string: "https://api-v2.soundcloud.com/me/library/all?limit=50&client_id=\(cid)"),
+        if let validToken = token, !validToken.isEmpty,
+           let libURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/me/library/all?limit=50&client_id=\(cid)")),
            let lData = try? await strictOAuthGet(url: libURL, token: validToken),
            let lJSON = try? JSONSerialization.jsonObject(with: lData) as? [String: Any],
            let collection = lJSON["collection"] as? [[String: Any]] {
@@ -246,7 +276,7 @@ final class SoundCloudDownloader: ObservableObject {
             let rawTracks = (pl["tracks"] as? [[String: Any]]) ?? []
             let hydrated = await hydratePlaylistTracks(rawTracks: rawTracks, cid: cid)
             if !hydrated.isEmpty {
-                library.upsertSoundCloudPlaylist(name: title, tracks: hydrated)
+                newlyAddedCount += library.upsertSoundCloudPlaylist(name: title, tracks: hydrated)
             }
         }
 
@@ -281,6 +311,17 @@ final class SoundCloudDownloader: ObservableObject {
                 if let track = parseTrack(from: dict), let scID = track.soundcloudID {
                     parsedByID[scID] = track
                 }
+            }
+        }
+
+        // Single-track fallback for any remaining stub IDs omitted by bulk /tracks?ids=
+        let stillMissing = missingIDs.filter { parsedByID[$0] == nil }.prefix(6)
+        for scID in stillMissing {
+            if let singleURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/tracks/\(scID)?client_id=\(cid)")),
+               let data = try? await apiGet(url: singleURL, token: nil),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let track = parseTrack(from: dict) {
+                parsedByID[scID] = track
             }
         }
 
@@ -576,18 +617,31 @@ final class SoundCloudDownloader: ObservableObject {
 
     /// Resilient GET: tries unauthenticated (or optional OAuth), automatically falls back without OAuth on 401/403,
     /// and automatically refreshes rotated `client_id` once if needed!
-    private func apiGet(url: URL, token: String?, allowClientIDRefresh: Bool = true) async throws -> Data {
+    private func apiGet(url: URL, token: String?, allowClientIDRefresh: Bool = true, allowTransientRetry: Bool = true) async throws -> Data {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.setValue("no-cache, no-store, max-age=0", forHTTPHeaderField: "Cache-Control")
+        req.setValue("no-cache", forHTTPHeaderField: "Pragma")
         if let token, !token.isEmpty {
             req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await URLSession.shared.data(for: req)
+        } catch {
+            if allowTransientRetry {
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                return try await apiGet(url: url, token: token, allowClientIDRefresh: allowClientIDRefresh, allowTransientRetry: false)
+            }
+            throw error
+        }
+
         if let http = resp as? HTTPURLResponse {
             if (http.statusCode == 401 || http.statusCode == 403) && token != nil && !token!.isEmpty {
                 // Expired OAuth token! Retry immediately without OAuth header
-                return try await apiGet(url: url, token: nil, allowClientIDRefresh: allowClientIDRefresh)
+                return try await apiGet(url: url, token: nil, allowClientIDRefresh: allowClientIDRefresh, allowTransientRetry: allowTransientRetry)
             }
             if (http.statusCode == 401 || http.statusCode == 403) && allowClientIDRefresh {
                 // Rotated client_id! Scrape a fresh client_id and retry once
@@ -596,8 +650,12 @@ final class SoundCloudDownloader: ObservableObject {
                 let freshCID = try await ensureClientID()
                 let updatedURLStr = url.absoluteString.replacingOccurrences(of: "client_id=\(oldCID)", with: "client_id=\(freshCID)")
                 if let retryURL = URL(string: updatedURLStr) {
-                    return try await apiGet(url: retryURL, token: nil, allowClientIDRefresh: false)
+                    return try await apiGet(url: retryURL, token: nil, allowClientIDRefresh: false, allowTransientRetry: allowTransientRetry)
                 }
+            }
+            if (http.statusCode == 429 || http.statusCode >= 500) && allowTransientRetry {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                return try await apiGet(url: url, token: token, allowClientIDRefresh: allowClientIDRefresh, allowTransientRetry: false)
             }
             if http.statusCode >= 400 {
                 throw SoundCloudDownloadError.downloadFailed("HTTP \(http.statusCode)")
@@ -609,12 +667,21 @@ final class SoundCloudDownloader: ObservableObject {
     private func strictOAuthGet(url: URL, token: String) async throws -> Data {
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.setValue("no-cache, no-store, max-age=0", forHTTPHeaderField: "Cache-Control")
+        req.setValue("no-cache", forHTTPHeaderField: "Pragma")
         req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
             throw SoundCloudDownloadError.invalidToken
         }
         return data
+    }
+
+    private func withCacheBuster(_ urlString: String) -> String {
+        let sep = urlString.contains("?") ? "&" : "?"
+        let stamp = Int(Date().timeIntervalSince1970 * 1000)
+        let nonce = Int.random(in: 1000...9999)
+        return "\(urlString)\(sep)_nocache=\(stamp)_\(nonce)"
     }
 
     private func appendClientID(_ urlString: String, cid: String) -> String {

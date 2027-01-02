@@ -66,8 +66,8 @@ struct WaveformView: View {
                             height: lowerH
                         )
 
-                        let upperColor: Color = isPlayed ? SCTheme.orange : Color.white.opacity(0.90)
-                        let lowerColor: Color = isPlayed ? SCTheme.orange.opacity(0.45) : Color.white.opacity(0.32)
+                        let upperColor: Color = isPlayed ? SCTheme.orange : SCTheme.waveformUnplayedUpper
+                        let lowerColor: Color = isPlayed ? SCTheme.orange.opacity(0.45) : SCTheme.waveformUnplayedLower
 
                         context.fill(
                             Path(roundedRect: upperRect, cornerRadius: barWidth / 2),

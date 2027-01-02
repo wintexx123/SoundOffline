@@ -210,14 +210,42 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
-    func upsertSoundCloudPlaylist(name: String, tracks playlistTracks: [Track]) {
-        let syncedIDs = playlistTracks.map { upsertSoundCloudTrack($0).id }
+    @discardableResult
+    func upsertSoundCloudPlaylist(name: String, tracks playlistTracks: [Track]) -> Int {
+        var brandNewFromPlaylist: [Track] = []
+        var syncedIDs: [UUID] = []
+
+        for incoming in playlistTracks {
+            if let scID = incoming.soundcloudID,
+               let idx = tracks.firstIndex(where: { $0.soundcloudID == scID }) {
+                tracks[idx].title = incoming.title
+                tracks[idx].artist = incoming.artist
+                tracks[idx].duration = incoming.duration > 0 ? incoming.duration : tracks[idx].duration
+                tracks[idx].artworkURL = incoming.artworkURL ?? tracks[idx].artworkURL
+                tracks[idx].transcodingURL = incoming.transcodingURL ?? tracks[idx].transcodingURL
+                tracks[idx].trackAuthorization = incoming.trackAuthorization ?? tracks[idx].trackAuthorization
+                tracks[idx].isDRMLocked = incoming.isDRMLocked
+                syncedIDs.append(tracks[idx].id)
+            } else if let scID = incoming.soundcloudID,
+                      let pending = brandNewFromPlaylist.first(where: { $0.soundcloudID == scID }) {
+                syncedIDs.append(pending.id)
+            } else {
+                brandNewFromPlaylist.append(incoming)
+                syncedIDs.append(incoming.id)
+            }
+        }
+
+        if !brandNewFromPlaylist.isEmpty {
+            tracks.insert(contentsOf: brandNewFromPlaylist, at: 0)
+        }
+
         if let idx = playlists.firstIndex(where: { $0.name == name }) {
             playlists[idx].trackIDs = syncedIDs
         } else {
             playlists.append(Playlist(name: name, trackIDs: syncedIDs))
         }
         save()
+        return brandNewFromPlaylist.count
     }
 
     // MARK: - Import from Files / Folders / Finder

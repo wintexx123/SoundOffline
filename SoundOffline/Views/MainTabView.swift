@@ -3,10 +3,12 @@ import SwiftUI
 enum AppTab: Int {
     case myTracks = 0
     case playlists = 1
+    case settings = 2
 }
 
 struct MainTabView: View {
     @EnvironmentObject var player: AudioPlayerService
+    @EnvironmentObject var themeManager: ThemeManager
     @State private var selectedTab: AppTab = .myTracks
 
     var body: some View {
@@ -15,19 +17,26 @@ struct MainTabView: View {
                 // Active tab content
                 ZStack {
                     MyTracksView()
+                        .id(themeManager.selectedTheme)
                         .opacity(selectedTab == .myTracks ? 1 : 0)
                         .allowsHitTesting(selectedTab == .myTracks)
 
                     PlaylistsView()
+                        .id(themeManager.selectedTheme)
                         .opacity(selectedTab == .playlists ? 1 : 0)
                         .allowsHitTesting(selectedTab == .playlists)
+
+                    SettingsView()
+                        .opacity(selectedTab == .settings ? 1 : 0)
+                        .allowsHitTesting(selectedTab == .settings)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 // Docked SoundCloud Mini Player right above Tab Bar
                 MiniPlayerView()
+                    .id(themeManager.selectedTheme)
 
-                // Minimal 2-Tab SoundCloud Bottom Bar
+                // 3-Tab SoundCloud Bottom Bar
                 HStack(spacing: 0) {
                     TabBarButton(
                         title: "Мои треки",
@@ -44,10 +53,18 @@ struct MainTabView: View {
                     ) {
                         selectedTab = .playlists
                     }
+
+                    TabBarButton(
+                        title: "Настройки",
+                        icon: "gearshape.fill",
+                        isSelected: selectedTab == .settings
+                    ) {
+                        selectedTab = .settings
+                    }
                 }
                 .padding(.top, 8)
                 .padding(.bottom, 4)
-                .background(Color(red: 0.08, green: 0.08, blue: 0.08))
+                .background(SCTheme.tabBar)
                 .overlay(alignment: .top) {
                     Rectangle()
                         .fill(SCTheme.divider)
@@ -59,10 +76,12 @@ struct MainTabView: View {
             // Interactive SoundCloud Full Player Overlay (supports live swipe-down reveal!)
             if player.showFullPlayer, player.currentTrack != nil {
                 FullPlayerView()
+                    .id(themeManager.selectedTheme)
                     .transition(.move(edge: .bottom))
                     .zIndex(10)
             }
         }
+        .tint(SCTheme.orange)
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: player.showFullPlayer)
     }
 }

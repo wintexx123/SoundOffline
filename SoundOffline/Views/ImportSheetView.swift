@@ -125,7 +125,7 @@ struct ImportSheetView: View {
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 12)
                                     .background(scURL.isEmpty || downloader.isDownloading ? SCTheme.surfaceElevated : SCTheme.orange)
-                                    .foregroundColor(.white)
+                                    .foregroundColor(scURL.isEmpty || downloader.isDownloading ? .white : SCTheme.onAccent)
                                     .cornerRadius(8)
                                 }
                                 .disabled(scURL.isEmpty || downloader.isDownloading)

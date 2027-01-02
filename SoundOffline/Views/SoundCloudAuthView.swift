@@ -68,7 +68,7 @@ struct SoundCloudAuthView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
                             .background(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || soundcloud.isDownloading ? SCTheme.surfaceElevated : SCTheme.orange)
-                            .foregroundColor(.white)
+                            .foregroundColor(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || soundcloud.isDownloading ? .white : SCTheme.onAccent)
                             .cornerRadius(24)
                         }
                         .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || soundcloud.isDownloading)

@@ -59,7 +59,7 @@ struct PlaylistsView: View {
                                         .padding(.horizontal, 24)
                                         .padding(.vertical, 11)
                                         .background(SCTheme.orange)
-                                        .foregroundColor(.white)
+                                        .foregroundColor(SCTheme.onAccent)
                                         .cornerRadius(24)
                                 }
                                 .padding(.top, 4)

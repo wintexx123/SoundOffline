@@ -53,7 +53,7 @@ struct PlaylistDetailView: View {
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 11)
                                     .background(SCTheme.orange)
-                                    .foregroundColor(.white)
+                                    .foregroundColor(SCTheme.onAccent)
                                     .cornerRadius(24)
                                 }
 

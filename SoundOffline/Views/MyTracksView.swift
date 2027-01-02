@@ -159,7 +159,7 @@ struct MyTracksView: View {
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 11)
                                     .background(SCTheme.orange)
-                                    .foregroundColor(.white)
+                                    .foregroundColor(SCTheme.onAccent)
                                     .cornerRadius(24)
                                 }
 
@@ -207,7 +207,7 @@ struct MyTracksView: View {
                                             .padding(.horizontal, 24)
                                             .padding(.vertical, 11)
                                             .background(SCTheme.orange)
-                                            .foregroundColor(.white)
+                                            .foregroundColor(SCTheme.onAccent)
                                             .cornerRadius(24)
                                     }
                                     .padding(.top, 4)
@@ -298,7 +298,7 @@ private struct FilterChipButton: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(isSelected ? SCTheme.orange : SCTheme.surface)
-            .foregroundColor(isSelected ? .white : SCTheme.textSecondary)
+            .foregroundColor(isSelected ? SCTheme.onAccent : SCTheme.textSecondary)
             .cornerRadius(16)
         }
     }
