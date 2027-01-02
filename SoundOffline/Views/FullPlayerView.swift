@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct FullPlayerView: View {
     @EnvironmentObject var player: AudioPlayerService
@@ -249,12 +250,35 @@ struct FullPlayerView: View {
                             // Transport Controls
                             HStack(spacing: 0) {
                                 Button {
-                                    player.toggleShuffle()
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.easeInOut(duration: 0.24)) {
+                                        player.toggleShuffle()
+                                    }
                                 } label: {
-                                    Image(systemName: "shuffle")
-                                        .font(.system(size: 19, weight: .semibold))
-                                        .foregroundColor(player.isShuffleEnabled ? SCTheme.orange : SCTheme.textSecondary)
-                                        .frame(maxWidth: .infinity)
+                                    HStack(spacing: 5) {
+                                        ZStack {
+                                            Capsule()
+                                                .fill(Color.white.opacity(player.isShuffleEnabled ? 0.14 : 0.04))
+                                                .frame(width: 36, height: 30)
+                                                .overlay(
+                                                    Capsule()
+                                                        .stroke(Color.white.opacity(player.isShuffleEnabled ? 0.95 : 0.68), lineWidth: 1.2)
+                                                )
+
+                                            Image(systemName: "shuffle")
+                                                .font(.system(size: 15.5, weight: .semibold))
+                                                .foregroundColor(player.isShuffleEnabled ? .white : SCTheme.textSecondary)
+                                        }
+
+                                        Circle()
+                                            .fill(Color.white)
+                                            .frame(width: 5.5, height: 5.5)
+                                            .shadow(color: .white.opacity(player.isShuffleEnabled ? 0.85 : 0.0), radius: 3.5)
+                                            .opacity(player.isShuffleEnabled ? 1.0 : 0.0)
+                                            .scaleEffect(player.isShuffleEnabled ? 1.0 : 0.35)
+                                    }
+                                    .animation(.easeInOut(duration: 0.24), value: player.isShuffleEnabled)
+                                    .frame(maxWidth: .infinity)
                                 }
 
                                 Button {
