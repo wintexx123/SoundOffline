@@ -9,6 +9,8 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
     var artworkURL: String?
     var soundcloudID: Int?
     var transcodingURL: String?
+    var trackAuthorization: String?
+    var isDRMLocked: Bool?
     var duration: TimeInterval
     var dateAdded: Date
     var waveformSamples: [Float]?
@@ -18,7 +20,11 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Tracks", isDirectory: true)
             .appendingPathComponent(fileName)
-        return FileManager.default.fileExists(atPath: url.path)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber else {
+            return false
+        }
+        return size.intValue >= 24_000
     }
 
     init(
@@ -30,6 +36,8 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
         artworkURL: String? = nil,
         soundcloudID: Int? = nil,
         transcodingURL: String? = nil,
+        trackAuthorization: String? = nil,
+        isDRMLocked: Bool? = nil,
         duration: TimeInterval = 0,
         dateAdded: Date = Date(),
         waveformSamples: [Float]? = nil
@@ -42,6 +50,8 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
         self.artworkURL = artworkURL
         self.soundcloudID = soundcloudID
         self.transcodingURL = transcodingURL
+        self.trackAuthorization = trackAuthorization
+        self.isDRMLocked = isDRMLocked
         self.duration = duration
         self.dateAdded = dateAdded
         self.waveformSamples = waveformSamples

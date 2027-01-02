@@ -31,12 +31,13 @@ final class LibraryStore: ObservableObject {
     }
 
     private static let supportedExtensions: Set<String> = [
-        "mp3", "m4a", "aac", "wav", "flac", "aiff", "caf", "opus", "ogg"
+        "mp3", "m4a", "mp4", "aac", "wav", "flac", "aiff", "caf"
     ]
 
     init() {
         ensureDirectories()
         load()
+        sanitizeCorruptedDownloads()
         Task {
             await scanDocumentsRootForNewFiles()
         }
@@ -62,6 +63,45 @@ final class LibraryStore: ObservableObject {
     func tracks(in playlist: Playlist) -> [Track] {
         let map = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
         return playlist.trackIDs.compactMap { map[$0] }
+    }
+
+    // MARK: - Sanitize Corrupted v1/v2 Text/Broken Files
+
+    func sanitizeCorruptedDownloads() {
+        var modified = false
+        for i in tracks.indices {
+            guard let fileName = tracks[i].fileName, !fileName.isEmpty else { continue }
+            let url = tracksDirectory.appendingPathComponent(fileName)
+            guard fileManager.fileExists(atPath: url.path),
+                  let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+                  let size = (attrs[.size] as? NSNumber)?.intValue else {
+                tracks[i].fileName = nil
+                modified = true
+                continue
+            }
+
+            var isBad = size < 24_000
+            if !isBad, let handle = try? FileHandle(forReadingFrom: url) {
+                let headerData = (try? handle.read(upToCount: 32)) ?? Data()
+                try? handle.close()
+                if let text = String(data: headerData, encoding: .utf8) {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.hasPrefix("#EXTM3U") || trimmed.hasPrefix("{\"") || trimmed.hasPrefix("<!DOCTYPE") || trimmed.hasPrefix("<html") {
+                        isBad = true
+                    }
+                }
+            }
+
+            if isBad {
+                try? fileManager.removeItem(at: url)
+                tracks[i].fileName = nil
+                tracks[i].waveformSamples = nil
+                modified = true
+            }
+        }
+        if modified {
+            save()
+        }
     }
 
     // MARK: - Persistence
@@ -99,27 +139,43 @@ final class LibraryStore: ObservableObject {
            let idx = tracks.firstIndex(where: { $0.soundcloudID == scID }) {
             tracks[idx].title = incoming.title
             tracks[idx].artist = incoming.artist
-            tracks[idx].duration = incoming.duration
+            tracks[idx].duration = incoming.duration > 0 ? incoming.duration : tracks[idx].duration
             tracks[idx].artworkURL = incoming.artworkURL ?? tracks[idx].artworkURL
             tracks[idx].transcodingURL = incoming.transcodingURL ?? tracks[idx].transcodingURL
+            tracks[idx].trackAuthorization = incoming.trackAuthorization ?? tracks[idx].trackAuthorization
+            tracks[idx].isDRMLocked = incoming.isDRMLocked
             return tracks[idx]
         }
         tracks.append(incoming)
         return incoming
     }
 
-    func markTrackDownloaded(_ trackID: UUID, audioData: Data, fileExtension: String = "mp3", artworkData: Data?) {
+    func markTrackDownloadedFromFile(
+        _ trackID: UUID,
+        tempFileURL: URL,
+        fileExtension: String,
+        verifiedDuration: TimeInterval?,
+        artworkData: Data?
+    ) throws {
         guard let idx = tracks.firstIndex(where: { $0.id == trackID }) else { return }
-        let fileName = "\(trackID.uuidString).\(fileExtension)"
-        let destURL = tracksDirectory.appendingPathComponent(fileName)
-        do {
-            try audioData.write(to: destURL, options: .atomic)
-            tracks[idx].fileName = fileName
-        } catch {
-            return
+
+        // Remove any previous file
+        if let oldName = tracks[idx].fileName {
+            try? fileManager.removeItem(at: tracksDirectory.appendingPathComponent(oldName))
         }
 
-        if let artworkData, let image = UIImage(data: artworkData), let jpeg = image.jpegData(compressionQuality: 0.82) {
+        let fileName = "\(trackID.uuidString).\(fileExtension)"
+        let destURL = tracksDirectory.appendingPathComponent(fileName)
+        try? fileManager.removeItem(at: destURL)
+        try fileManager.moveItem(at: tempFileURL, to: destURL)
+
+        tracks[idx].fileName = fileName
+        tracks[idx].waveformSamples = nil
+        if let dur = verifiedDuration, dur > 0 {
+            tracks[idx].duration = dur
+        }
+
+        if let artworkData, let image = UIImage(data: artworkData), let jpeg = image.jpegData(compressionQuality: 0.84) {
             let artName = "\(trackID.uuidString).jpg"
             let artURL = artworksDirectory.appendingPathComponent(artName)
             try? jpeg.write(to: artURL, options: .atomic)
@@ -241,7 +297,7 @@ final class LibraryStore: ObservableObject {
         if let artData = overrideArtworkData ?? extracted.artworkData {
             let artName = "\(trackID.uuidString).jpg"
             let artURL = artworksDirectory.appendingPathComponent(artName)
-            if let image = UIImage(data: artData), let jpeg = image.jpegData(compressionQuality: 0.82) {
+            if let image = UIImage(data: artData), let jpeg = image.jpegData(compressionQuality: 0.84) {
                 try? jpeg.write(to: artURL, options: .atomic)
                 artworkFileName = artName
             }
@@ -329,6 +385,7 @@ final class LibraryStore: ObservableObject {
         }
         if let idx = tracks.firstIndex(where: { $0.id == track.id }) {
             tracks[idx].fileName = nil
+            tracks[idx].waveformSamples = nil
             save()
         }
     }

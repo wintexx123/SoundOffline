@@ -54,6 +54,31 @@ struct MyTracksView: View {
                         .padding(.top, 8)
                         .padding(.bottom, 10)
 
+                        if let err = player.playbackError ?? soundcloud.lastErrorMessage {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(SCTheme.orange)
+                                Text(err)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(.white)
+                                    .lineLimit(2)
+                                Spacer()
+                                Button {
+                                    player.playbackError = nil
+                                    soundcloud.lastErrorMessage = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundColor(SCTheme.textSecondary)
+                                }
+                            }
+                            .padding(10)
+                            .background(SCTheme.surfaceElevated)
+                            .cornerRadius(8)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 10)
+                        }
+
                         // Filter Chips: All Tracks vs Offline Only
                         if !library.tracks.isEmpty {
                             HStack(spacing: 8) {
