@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct MyTracksView: View {
     @EnvironmentObject var library: LibraryStore
@@ -79,25 +80,63 @@ struct MyTracksView: View {
                             .padding(.bottom, 10)
                         }
 
-                        // Filter Chips: All Tracks vs Offline Only
-                        if !library.tracks.isEmpty {
+                        if let syncMsg = soundcloud.syncFeedbackMessage {
                             HStack(spacing: 8) {
-                                FilterChipButton(
-                                    title: "Все (\(library.tracks.count))",
-                                    isSelected: !onlyOffline
-                                ) {
-                                    onlyOffline = false
+                                if soundcloud.isSyncingLibrary {
+                                    ProgressView()
+                                        .tint(SCTheme.orange)
+                                        .scaleEffect(0.8)
+                                } else {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(SCTheme.orange)
+                                        .font(.system(size: 13))
                                 }
+                                Text(syncMsg)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(SCTheme.surfaceElevated)
+                            .cornerRadius(8)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 10)
+                        }
 
-                                FilterChipButton(
-                                    title: "Оффлайн (\(offlineCount))",
-                                    icon: "arrow.down.circle.fill",
-                                    isSelected: onlyOffline
-                                ) {
-                                    onlyOffline = true
+                        // Filter Chips on left + Circular Refresh/Sync Arrow right above "Перемешать"
+                        if !library.tracks.isEmpty || soundcloud.isLoggedIn {
+                            HStack(spacing: 8) {
+                                if !library.tracks.isEmpty {
+                                    FilterChipButton(
+                                        title: "Все (\(library.tracks.count))",
+                                        isSelected: !onlyOffline
+                                    ) {
+                                        onlyOffline = false
+                                    }
+
+                                    FilterChipButton(
+                                        title: "Оффлайн (\(offlineCount))",
+                                        icon: "arrow.down.circle.fill",
+                                        isSelected: onlyOffline
+                                    ) {
+                                        onlyOffline = true
+                                    }
                                 }
 
                                 Spacer()
+
+                                RefreshLibraryButton(isSyncing: soundcloud.isSyncingLibrary) {
+                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                    if soundcloud.isLoggedIn {
+                                        Task {
+                                            await soundcloud.refreshLibrary(library: library)
+                                        }
+                                    } else {
+                                        showTokenSheet = true
+                                    }
+                                }
                             }
                             .padding(.horizontal, 16)
                             .padding(.bottom, 12)
@@ -262,5 +301,37 @@ private struct FilterChipButton: View {
             .foregroundColor(isSelected ? .white : SCTheme.textSecondary)
             .cornerRadius(16)
         }
+    }
+}
+
+private struct RefreshLibraryButton: View {
+    let isSyncing: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isSyncing)) { context in
+                let angle = isSyncing
+                    ? (context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9) * 360.0
+                    : 0.0
+
+                ZStack {
+                    Circle()
+                        .fill(isSyncing ? SCTheme.orange.opacity(0.22) : SCTheme.surfaceElevated)
+                        .frame(width: 36, height: 36)
+                        .overlay(
+                            Circle()
+                                .stroke(isSyncing ? SCTheme.orange : Color.white.opacity(0.14), lineWidth: 1)
+                        )
+
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(SCTheme.orange)
+                        .rotationEffect(.degrees(angle))
+                }
+            }
+        }
+        .disabled(isSyncing)
+        .accessibilityLabel("Обновить и синхронизировать треки с SoundCloud")
     }
 }

@@ -37,8 +37,10 @@ private struct TranscodingCandidate {
 @MainActor
 final class SoundCloudDownloader: ObservableObject {
     @Published var isDownloading = false
+    @Published var isSyncingLibrary = false
     @Published var downloadingTrackIDs: Set<UUID> = []
     @Published var statusMessage = ""
+    @Published var syncFeedbackMessage: String?
     @Published var lastErrorMessage: String?
     @Published var username: String {
         didSet { UserDefaults.standard.set(username, forKey: "sc_username") }
@@ -136,10 +138,57 @@ final class SoundCloudDownloader: ObservableObject {
             self.username = name
         }
 
-        try await syncByUserID(userID, token: activeValidToken, library: library)
+        _ = try await syncByUserID(userID, token: activeValidToken, library: library)
     }
 
-    private func syncByUserID(_ userID: Int, token: String?, library: LibraryStore) async throws {
+    /// Quick one-tap refresh from "Мои треки" to pull newly liked SoundCloud tracks and playlists.
+    func refreshLibrary(library: LibraryStore) async {
+        guard !isSyncingLibrary && !isDownloading else { return }
+        isSyncingLibrary = true
+        isDownloading = true
+        lastErrorMessage = nil
+        syncFeedbackMessage = "Синхронизация с SoundCloud..."
+        defer {
+            isSyncingLibrary = false
+            isDownloading = false
+        }
+
+        do {
+            let trimmedToken = oauthToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if savedUserID > 0 {
+                let added = try await syncByUserID(
+                    savedUserID,
+                    token: trimmedToken.isEmpty ? nil : trimmedToken,
+                    library: library
+                )
+                syncFeedbackMessage = added > 0
+                    ? "Добавлено новых треков: \(added)"
+                    : "Библиотека обновлена — новых треков нет"
+            } else if !trimmedToken.isEmpty {
+                let beforeCount = library.tracks.count
+                try await loginAndSync(token: trimmedToken, library: library)
+                let added = max(0, library.tracks.count - beforeCount)
+                syncFeedbackMessage = added > 0
+                    ? "Добавлено новых треков: \(added)"
+                    : "Библиотека обновлена"
+            } else {
+                throw SoundCloudDownloadError.invalidToken
+            }
+
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_800_000_000)
+                if !self.isSyncingLibrary {
+                    self.syncFeedbackMessage = nil
+                }
+            }
+        } catch {
+            syncFeedbackMessage = nil
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    private func syncByUserID(_ userID: Int, token: String?, library: LibraryStore) async throws -> Int {
         let cid = try await ensureClientID()
 
         // 1. Sync Likes (Мои треки)
@@ -162,9 +211,7 @@ final class SoundCloudDownloader: ObservableObject {
             nextLikesURL = json["next_href"] as? String
         }
 
-        for track in syncedLikeTracks {
-            _ = library.upsertSoundCloudTrack(track)
-        }
+        let newlyAddedCount = library.mergeSyncedLikes(syncedLikeTracks)
 
         // 2. Sync Playlists (Плейлисты)
         statusMessage = "Загружаем «Плейлисты»..."
@@ -205,6 +252,7 @@ final class SoundCloudDownloader: ObservableObject {
 
         library.save()
         statusMessage = "Готово! Синхронизировано."
+        return newlyAddedCount
     }
 
     private func hydratePlaylistTracks(rawTracks: [[String: Any]], cid: String) async -> [Track] {
@@ -530,6 +578,7 @@ final class SoundCloudDownloader: ObservableObject {
     /// and automatically refreshes rotated `client_id` once if needed!
     private func apiGet(url: URL, token: String?, allowClientIDRefresh: Bool = true) async throws -> Data {
         var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         if let token, !token.isEmpty {
             req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
         }
@@ -559,6 +608,7 @@ final class SoundCloudDownloader: ObservableObject {
 
     private func strictOAuthGet(url: URL, token: String) async throws -> Data {
         var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {

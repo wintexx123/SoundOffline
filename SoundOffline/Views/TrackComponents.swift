@@ -116,7 +116,7 @@ struct TrackRowView: View {
                 ProgressView()
                     .tint(SCTheme.orange)
                     .frame(width: 34, height: 36)
-            } else if track.transcodingURL != nil {
+            } else if track.transcodingURL != nil || track.soundcloudID != nil {
                 Button {
                     Task {
                         try? await soundcloud.downloadSingleSyncedTrack(track, library: library)
@@ -132,7 +132,7 @@ struct TrackRowView: View {
 
             // Track menu
             Menu {
-                if !track.isDownloadedOffline && track.transcodingURL != nil {
+                if !track.isDownloadedOffline && (track.transcodingURL != nil || track.soundcloudID != nil) {
                     Button {
                         Task {
                             try? await soundcloud.downloadSingleSyncedTrack(track, library: library)

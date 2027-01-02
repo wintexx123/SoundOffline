@@ -204,7 +204,7 @@ struct FullPlayerView: View {
                                     .padding(.vertical, 7)
                                     .background(Color.white.opacity(0.08))
                                     .cornerRadius(18)
-                                } else if track.transcodingURL != nil {
+                                } else if track.transcodingURL != nil || track.soundcloudID != nil {
                                     Button {
                                         Task {
                                             try? await soundcloud.downloadSingleSyncedTrack(track, library: library)

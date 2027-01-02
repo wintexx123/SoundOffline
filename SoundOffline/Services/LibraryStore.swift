@@ -134,6 +134,32 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - SoundCloud Sync Merging
 
+    /// Merges SoundCloud liked tracks (ordered newest-first from SoundCloud API).
+    /// Newly liked tracks are inserted at the top of `tracks` so recent additions appear first.
+    @discardableResult
+    func mergeSyncedLikes(_ incomingLikes: [Track]) -> Int {
+        var brandNew: [Track] = []
+        for incoming in incomingLikes {
+            if let scID = incoming.soundcloudID,
+               let idx = tracks.firstIndex(where: { $0.soundcloudID == scID }) {
+                tracks[idx].title = incoming.title
+                tracks[idx].artist = incoming.artist
+                tracks[idx].duration = incoming.duration > 0 ? incoming.duration : tracks[idx].duration
+                tracks[idx].artworkURL = incoming.artworkURL ?? tracks[idx].artworkURL
+                tracks[idx].transcodingURL = incoming.transcodingURL ?? tracks[idx].transcodingURL
+                tracks[idx].trackAuthorization = incoming.trackAuthorization ?? tracks[idx].trackAuthorization
+                tracks[idx].isDRMLocked = incoming.isDRMLocked
+            } else {
+                brandNew.append(incoming)
+            }
+        }
+        if !brandNew.isEmpty {
+            tracks.insert(contentsOf: brandNew, at: 0)
+            save()
+        }
+        return brandNew.count
+    }
+
     func upsertSoundCloudTrack(_ incoming: Track) -> Track {
         if let scID = incoming.soundcloudID,
            let idx = tracks.firstIndex(where: { $0.soundcloudID == scID }) {
