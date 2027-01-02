@@ -134,30 +134,56 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - SoundCloud Sync Merging
 
-    /// Merges SoundCloud liked tracks (ordered newest-first from SoundCloud API).
-    /// Newly liked tracks are inserted at the top of `tracks` so recent additions appear first.
+    /// Synchronizes and sorts liked tracks so `tracks` matches SoundCloud's exact newest-first order 1-to-1,
+    /// preserving every local offline download, artwork, UUID, and keeping any local-only/playlist-only tracks after likes.
     @discardableResult
-    func mergeSyncedLikes(_ incomingLikes: [Track]) -> Int {
-        var brandNew: [Track] = []
-        for incoming in incomingLikes {
-            if let scID = incoming.soundcloudID,
-               let idx = tracks.firstIndex(where: { $0.soundcloudID == scID }) {
-                tracks[idx].title = incoming.title
-                tracks[idx].artist = incoming.artist
-                tracks[idx].duration = incoming.duration > 0 ? incoming.duration : tracks[idx].duration
-                tracks[idx].artworkURL = incoming.artworkURL ?? tracks[idx].artworkURL
-                tracks[idx].transcodingURL = incoming.transcodingURL ?? tracks[idx].transcodingURL
-                tracks[idx].trackAuthorization = incoming.trackAuthorization ?? tracks[idx].trackAuthorization
-                tracks[idx].isDRMLocked = incoming.isDRMLocked
-            } else {
-                brandNew.append(incoming)
+    func mergeSyncedLikes(_ incomingLikes: [Track]) -> (added: Int, reordered: Bool) {
+        guard !incomingLikes.isEmpty else { return (0, false) }
+
+        var bySCID: [Int: Track] = [:]
+        for existing in tracks {
+            if let scID = existing.soundcloudID, bySCID[scID] == nil {
+                bySCID[scID] = existing
             }
         }
-        if !brandNew.isEmpty {
-            tracks.insert(contentsOf: brandNew, at: 0)
-            save()
+
+        var orderedLikes: [Track] = []
+        var likedSCIDSet = Set<Int>()
+        var brandNewCount = 0
+
+        for incoming in incomingLikes {
+            guard let scID = incoming.soundcloudID else { continue }
+            if likedSCIDSet.contains(scID) { continue }
+            likedSCIDSet.insert(scID)
+
+            if var existing = bySCID[scID] {
+                existing.title = incoming.title
+                existing.artist = incoming.artist
+                if incoming.duration > 0 { existing.duration = incoming.duration }
+                existing.artworkURL = incoming.artworkURL ?? existing.artworkURL
+                existing.transcodingURL = incoming.transcodingURL ?? existing.transcodingURL
+                existing.trackAuthorization = incoming.trackAuthorization ?? existing.trackAuthorization
+                existing.isDRMLocked = incoming.isDRMLocked
+                orderedLikes.append(existing)
+            } else {
+                orderedLikes.append(incoming)
+                brandNewCount += 1
+            }
         }
-        return brandNew.count
+
+        // Preserve local imported MP3/M4A files (no soundcloudID) at the very top ONLY if user imported local files,
+        // and keep playlist-only SoundCloud tracks (not in likedSCIDSet) after the liked tracks so they never displace likes!
+        let localImported = tracks.filter { $0.soundcloudID == nil }
+        let playlistOnlySC = tracks.filter {
+            guard let scID = $0.soundcloudID else { return false }
+            return !likedSCIDSet.contains(scID)
+        }
+
+        let newList = orderedLikes + localImported + playlistOnlySC
+        let orderChanged = newList.map(\.id) != tracks.map(\.id)
+        tracks = newList
+        save()
+        return (brandNewCount, orderChanged)
     }
 
     func upsertSoundCloudTrack(_ incoming: Track) -> Track {
@@ -211,7 +237,12 @@ final class LibraryStore: ObservableObject {
     }
 
     @discardableResult
-    func upsertSoundCloudPlaylist(name: String, tracks playlistTracks: [Track]) -> Int {
+    func upsertSoundCloudPlaylist(
+        name: String,
+        soundcloudPlaylistID: Int? = nil,
+        secretToken: String? = nil,
+        tracks playlistTracks: [Track]
+    ) -> Int {
         var brandNewFromPlaylist: [Track] = []
         var syncedIDs: [UUID] = []
 
@@ -235,14 +266,30 @@ final class LibraryStore: ObservableObject {
             }
         }
 
+        // Append playlist-only tracks at the end so they NEVER push newer liked tracks down from #1!
         if !brandNewFromPlaylist.isEmpty {
-            tracks.insert(contentsOf: brandNewFromPlaylist, at: 0)
+            tracks.append(contentsOf: brandNewFromPlaylist)
         }
 
-        if let idx = playlists.firstIndex(where: { $0.name == name }) {
+        let matchIdx = playlists.firstIndex { pl in
+            if let scPID = soundcloudPlaylistID, let existingPID = pl.soundcloudPlaylistID {
+                return scPID == existingPID
+            }
+            return pl.name.caseInsensitiveCompare(name) == .orderedSame
+        }
+
+        if let idx = matchIdx {
+            playlists[idx].name = name
             playlists[idx].trackIDs = syncedIDs
+            playlists[idx].soundcloudPlaylistID = soundcloudPlaylistID ?? playlists[idx].soundcloudPlaylistID
+            playlists[idx].secretToken = secretToken ?? playlists[idx].secretToken
         } else {
-            playlists.append(Playlist(name: name, trackIDs: syncedIDs))
+            playlists.append(Playlist(
+                name: name,
+                trackIDs: syncedIDs,
+                soundcloudPlaylistID: soundcloudPlaylistID,
+                secretToken: secretToken
+            ))
         }
         save()
         return brandNewFromPlaylist.count

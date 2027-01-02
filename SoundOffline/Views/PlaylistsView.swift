@@ -3,11 +3,13 @@ import SwiftUI
 struct PlaylistsView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var player: AudioPlayerService
+    @EnvironmentObject var soundcloud: SoundCloudDownloader
 
     @State private var searchText = ""
     @State private var showCreateAlert = false
     @State private var newPlaylistName = ""
     @State private var showImportSheet = false
+    @State private var showAuthSheet = false
 
     private var filteredPlaylists: [Playlist] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -35,7 +37,37 @@ struct PlaylistsView: View {
                         .cornerRadius(8)
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
-                        .padding(.bottom, 14)
+                        .padding(.bottom, 10)
+
+                        if soundcloud.isLoggedIn && !soundcloud.hasActiveOAuthSession && library.playlists.contains(where: { $0.soundcloudPlaylistID == nil && $0.trackIDs.count <= 5 && !$0.trackIDs.isEmpty }) {
+                            Button {
+                                showAuthSheet = true
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "lock.open.rotation")
+                                        .foregroundColor(SCTheme.orange)
+                                        .font(.system(size: 16, weight: .semibold))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Обновить закрытые плейлисты (например, «дота»)")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundColor(.white)
+                                        Text("Нажми сюда, чтобы войти в SC или вставь ссылку на плейлист в «+»")
+                                            .font(.system(size: 11.5))
+                                            .foregroundColor(SCTheme.textSecondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(SCTheme.textMuted)
+                                }
+                                .padding(12)
+                                .background(SCTheme.surfaceElevated)
+                                .cornerRadius(10)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 12)
+                        }
 
                         if filteredPlaylists.isEmpty {
                             VStack(spacing: 14) {
@@ -90,6 +122,25 @@ struct PlaylistsView: View {
             }
             .navigationTitle("Плейлисты")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        if soundcloud.isLoggedIn {
+                            Task {
+                                await soundcloud.refreshLibrary(library: library)
+                            }
+                        } else {
+                            showAuthSheet = true
+                        }
+                    } label: {
+                        if soundcloud.isSyncingLibrary {
+                            ProgressView().tint(SCTheme.orange)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(SCTheme.orange)
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Button {
@@ -121,6 +172,9 @@ struct PlaylistsView: View {
             }
             .sheet(isPresented: $showImportSheet) {
                 ImportSheetView()
+            }
+            .sheet(isPresented: $showAuthSheet) {
+                SoundCloudAuthView()
             }
         }
     }

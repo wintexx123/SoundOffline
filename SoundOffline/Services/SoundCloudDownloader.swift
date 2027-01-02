@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import WebKit
 
 enum SoundCloudDownloadError: LocalizedError {
     case invalidURL
@@ -57,6 +58,12 @@ final class SoundCloudDownloader: ObservableObject {
 
     var isLoggedIn: Bool {
         savedUserID > 0 || !oauthToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var hasActiveOAuthSession: Bool {
+        let trimmed = oauthToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return !Self.isJWTExpired(trimmed)
     }
 
     init() {
@@ -141,6 +148,38 @@ final class SoundCloudDownloader: ObservableObject {
         _ = try await syncByUserID(userID, token: activeValidToken, library: library)
     }
 
+    /// Harvests a fresh `oauth_token` cookie from WKWebsiteDataStore if the user signed in via the in-app SoundCloud WebView.
+    func harvestOAuthTokenFromWebCookies() async -> String? {
+        let cookies = await withCheckedContinuation { (continuation: CheckedContinuation<[HTTPCookie], Never>) in
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { list in
+                continuation.resume(returning: list)
+            }
+        }
+        for cookie in cookies where cookie.name == "oauth_token" && cookie.domain.contains("soundcloud.com") {
+            let val = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !val.isEmpty && !Self.isJWTExpired(val) {
+                if self.oauthToken != val {
+                    self.oauthToken = val
+                }
+                if self.savedUserID == 0, let uid = Self.extractUserIDFromJWT(val) {
+                    self.savedUserID = uid
+                }
+                return val
+            }
+        }
+        return nil
+    }
+
+    private func resolveActiveToken(candidate: String?) async -> String? {
+        if let candidate, !candidate.isEmpty, !Self.isJWTExpired(candidate) {
+            return candidate
+        }
+        if let harvested = await harvestOAuthTokenFromWebCookies() {
+            return harvested
+        }
+        return nil
+    }
+
     /// Quick one-tap refresh from "Мои треки" to pull newly liked SoundCloud tracks and playlists.
     func refreshLibrary(library: LibraryStore) async {
         guard !isSyncingLibrary && !isDownloading else { return }
@@ -155,28 +194,38 @@ final class SoundCloudDownloader: ObservableObject {
 
         do {
             let trimmedToken = oauthToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            let activeToken = await resolveActiveToken(candidate: trimmedToken)
+
+            if savedUserID == 0, let uid = Self.extractUserIDFromJWT(trimmedToken) {
+                savedUserID = uid
+            }
+
             if savedUserID > 0 {
-                let added = try await syncByUserID(
+                let result = try await syncByUserID(
                     savedUserID,
-                    token: trimmedToken.isEmpty ? nil : trimmedToken,
+                    token: activeToken,
                     library: library
                 )
-                syncFeedbackMessage = added > 0
-                    ? "Добавлено новых треков: \(added)"
-                    : "Библиотека обновлена — новых треков нет"
+                if result.added > 0 {
+                    syncFeedbackMessage = "Добавлено новых треков: \(result.added)"
+                } else if result.reordered {
+                    syncFeedbackMessage = "Треки выстроены в порядке SoundCloud (\(library.tracks.count))"
+                } else {
+                    syncFeedbackMessage = "Библиотека актуальна (\(library.tracks.count) треков)"
+                }
             } else if !trimmedToken.isEmpty {
                 let beforeCount = library.tracks.count
                 try await loginAndSync(token: trimmedToken, library: library)
                 let added = max(0, library.tracks.count - beforeCount)
                 syncFeedbackMessage = added > 0
                     ? "Добавлено новых треков: \(added)"
-                    : "Библиотека обновлена"
+                    : "Библиотека синхронизирована"
             } else {
                 throw SoundCloudDownloadError.invalidToken
             }
 
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 2_800_000_000)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if !self.isSyncingLibrary {
                     self.syncFeedbackMessage = nil
                 }
@@ -188,104 +237,248 @@ final class SoundCloudDownloader: ObservableObject {
     }
 
     @discardableResult
-    private func syncByUserID(_ userID: Int, token: String?, library: LibraryStore) async throws -> Int {
+    private func syncByUserID(_ userID: Int, token: String?, library: LibraryStore) async throws -> (added: Int, reordered: Bool) {
         let cid = try await ensureClientID()
 
-        // 1. Sync Likes (Мои треки) — bypass SoundCloud CDN cache + try live /me/track_likes first when token is active
+        // Verify token once upfront so expired tokens NEVER cause 401 delays on every page!
+        var verifiedToken: String? = nil
+        if let candidate = await resolveActiveToken(candidate: token),
+           let meURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/me?client_id=\(cid)")),
+           let _ = try? await strictOAuthGet(url: meURL, token: candidate) {
+            verifiedToken = candidate
+        }
+
+        // 1. Sync ALL Likes (Мои треки) — limit=100, up to 50 pages (5,000 tracks!), exact SoundCloud newest-first order
         statusMessage = "Загружаем «Мои треки»..."
         var rawLikeTrackDicts: [[String: Any]] = []
         var seenLikeSCIDs = Set<Int>()
 
-        if let validToken = token, !validToken.isEmpty,
-           let meLikesURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/me/track_likes?limit=50&client_id=\(cid)")),
-           let meData = try? await strictOAuthGet(url: meLikesURL, token: validToken),
-           let meJSON = try? JSONSerialization.jsonObject(with: meData) as? [String: Any],
-           let meCol = meJSON["collection"] as? [[String: Any]] {
-            for item in meCol {
-                let trackDict = (item["track"] as? [String: Any]) ?? item
-                if let scID = trackDict["id"] as? Int, !seenLikeSCIDs.contains(scID) {
-                    seenLikeSCIDs.insert(scID)
-                    rawLikeTrackDicts.append(trackDict)
-                }
-            }
-        }
-
-        var nextLikesURL: String? = "https://api-v2.soundcloud.com/users/\(userID)/track_likes?limit=50&client_id=\(cid)"
-        var page = 0
-
-        while let urlStr = nextLikesURL,
-              let url = URL(string: withCacheBuster(appendClientID(urlStr, cid: cid))),
-              page < 12 {
-            page += 1
-            let data: Data
-            if page == 1 && rawLikeTrackDicts.isEmpty {
-                // Page 1 must NOT fail silently — throw real error if offline / blocked
-                data = try await apiGet(url: url, token: token)
-            } else {
-                guard let pageData = try? await apiGet(url: url, token: token) else { break }
-                data = pageData
-            }
-
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { break }
-            let collection = (json["collection"] as? [[String: Any]]) ?? []
-            for item in collection {
-                let trackDict = (item["track"] as? [String: Any]) ?? item
-                if let scID = trackDict["id"] as? Int {
-                    if !seenLikeSCIDs.contains(scID) {
+        if let validToken = verifiedToken {
+            var nextMeLikes: String? = "https://api-v2.soundcloud.com/me/track_likes?limit=100&client_id=\(cid)"
+            var mePage = 0
+            while let urlStr = nextMeLikes,
+                  let url = URL(string: withCacheBuster(appendClientID(urlStr, cid: cid))),
+                  mePage < 50 {
+                mePage += 1
+                guard let meData = try? await strictOAuthGet(url: url, token: validToken),
+                      let meJSON = try? JSONSerialization.jsonObject(with: meData) as? [String: Any] else { break }
+                let meCol = (meJSON["collection"] as? [[String: Any]]) ?? []
+                for item in meCol {
+                    let trackDict = (item["track"] as? [String: Any]) ?? item
+                    if let scID = trackDict["id"] as? Int, !seenLikeSCIDs.contains(scID) {
                         seenLikeSCIDs.insert(scID)
                         rawLikeTrackDicts.append(trackDict)
                     }
                 }
+                nextMeLikes = meJSON["next_href"] as? String
             }
-            nextLikesURL = json["next_href"] as? String
+        }
+
+        if rawLikeTrackDicts.isEmpty {
+            var nextLikesURL: String? = "https://api-v2.soundcloud.com/users/\(userID)/track_likes?limit=100&client_id=\(cid)"
+            var page = 0
+
+            while let urlStr = nextLikesURL,
+                  let url = URL(string: withCacheBuster(appendClientID(urlStr, cid: cid))),
+                  page < 50 {
+                page += 1
+                let data: Data
+                if page == 1 {
+                    data = try await apiGet(url: url, token: nil)
+                } else {
+                    guard let pageData = try? await apiGet(url: url, token: nil) else { break }
+                    data = pageData
+                }
+
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { break }
+                let collection = (json["collection"] as? [[String: Any]]) ?? []
+                for item in collection {
+                    let trackDict = (item["track"] as? [String: Any]) ?? item
+                    if let scID = trackDict["id"] as? Int, !seenLikeSCIDs.contains(scID) {
+                        seenLikeSCIDs.insert(scID)
+                        rawLikeTrackDicts.append(trackDict)
+                    }
+                }
+                nextLikesURL = json["next_href"] as? String
+            }
         }
 
         let syncedLikeTracks = await hydratePlaylistTracks(rawTracks: rawLikeTrackDicts, cid: cid)
-        var newlyAddedCount = library.mergeSyncedLikes(syncedLikeTracks)
+        let likesMerge = library.mergeSyncedLikes(syncedLikeTracks)
+        var newlyAddedCount = likesMerge.added
 
-        // 2. Sync Playlists (Плейлисты) — also with CDN cache-buster
+        // 2. Sync ALL Playlists (Public + Liked Playlists + Authenticated Library/Private + Saved Secret Tokens + Legacy 5-track Recovery!)
         statusMessage = "Загружаем «Плейлисты»..."
         var rawPlaylists: [[String: Any]] = []
 
+        // 2a. Authenticated /me/library/all and /me/playlists (captures private playlists like "дота"!)
+        if let validToken = verifiedToken {
+            var nextLibURL: String? = "https://api-v2.soundcloud.com/me/library/all?limit=50&client_id=\(cid)"
+            var libPage = 0
+            while let urlStr = nextLibURL,
+                  let libURL = URL(string: withCacheBuster(appendClientID(urlStr, cid: cid))),
+                  libPage < 10 {
+                libPage += 1
+                guard let lData = try? await strictOAuthGet(url: libURL, token: validToken),
+                      let lJSON = try? JSONSerialization.jsonObject(with: lData) as? [String: Any] else { break }
+                let collection = (lJSON["collection"] as? [[String: Any]]) ?? []
+                for entry in collection {
+                    if let pl = entry["playlist"] as? [String: Any] {
+                        rawPlaylists.append(pl)
+                    } else if (entry["kind"] as? String) == "playlist" {
+                        rawPlaylists.append(entry)
+                    }
+                }
+                nextLibURL = lJSON["next_href"] as? String
+            }
+
+            if let myPlsURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/me/playlists?limit=50&client_id=\(cid)")),
+               let mpData = try? await strictOAuthGet(url: myPlsURL, token: validToken),
+               let mpJSON = try? JSONSerialization.jsonObject(with: mpData) as? [String: Any],
+               let mpCol = mpJSON["collection"] as? [[String: Any]] {
+                rawPlaylists.append(contentsOf: mpCol)
+            }
+        }
+
+        // 2b. Public user playlists
         if let playlistsURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/users/\(userID)/playlists?limit=50&client_id=\(cid)")),
-           let pData = try? await apiGet(url: playlistsURL, token: token),
+           let pData = try? await apiGet(url: playlistsURL, token: nil),
            let pJSON = try? JSONSerialization.jsonObject(with: pData) as? [String: Any],
            let collection = pJSON["collection"] as? [[String: Any]] {
             rawPlaylists.append(contentsOf: collection)
         }
 
-        if let validToken = token, !validToken.isEmpty,
-           let libURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/me/library/all?limit=50&client_id=\(cid)")),
-           let lData = try? await strictOAuthGet(url: libURL, token: validToken),
-           let lJSON = try? JSONSerialization.jsonObject(with: lData) as? [String: Any],
-           let collection = lJSON["collection"] as? [[String: Any]] {
-            for entry in collection {
-                if let pl = entry["playlist"] as? [String: Any] {
-                    rawPlaylists.append(pl)
-                }
+        // 2c. Liked playlists from other users (/playlist_likes)
+        if let likedPlsURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/users/\(userID)/playlist_likes?limit=50&client_id=\(cid)")),
+           let lpData = try? await apiGet(url: likedPlsURL, token: nil),
+           let lpJSON = try? JSONSerialization.jsonObject(with: lpData) as? [String: Any],
+           let lpCol = lpJSON["collection"] as? [[String: Any]] {
+            for item in lpCol {
+                let pl = (item["playlist"] as? [String: Any]) ?? item
+                rawPlaylists.append(pl)
+            }
+        }
+
+        // 2d. Previously saved playlists with soundcloudPlaylistID / permanent secretToken (works even after 24h JWT expiry!)
+        for savedPL in library.playlists {
+            if let pid = savedPL.soundcloudPlaylistID {
+                var stub: [String: Any] = ["id": pid, "title": savedPL.name]
+                if let sec = savedPL.secretToken { stub["secret_token"] = sec }
+                rawPlaylists.append(stub)
             }
         }
 
         var seenPlaylistIDs = Set<Int>()
+        var updatedPlaylistNamesLower = Set<String>()
+
         for pl in rawPlaylists {
-            if let pid = pl["id"] as? Int {
-                if seenPlaylistIDs.contains(pid) { continue }
-                seenPlaylistIDs.insert(pid)
-            }
-            let title = (pl["title"] as? String) ?? "Плейлист"
-            let rawTracks = (pl["tracks"] as? [[String: Any]]) ?? []
-            let hydrated = await hydratePlaylistTracks(rawTracks: rawTracks, cid: cid)
+            guard let pid = pl["id"] as? Int else { continue }
+            if seenPlaylistIDs.contains(pid) { continue }
+            seenPlaylistIDs.insert(pid)
+
+            let secretToken = (pl["secret_token"] as? String)
+                ?? Self.extractSecretToken(from: pl["secret_uri"] as? String)
+                ?? Self.extractSecretToken(from: pl["uri"] as? String)
+
+            // Always expand full playlist via /playlists/{pid} whenever embedded tracks are missing or truncated (<= 5)!
+            let fullPL = await fetchFullPlaylistDict(
+                pid: pid,
+                fallbackDict: pl,
+                secretToken: secretToken,
+                token: verifiedToken,
+                cid: cid
+            )
+
+            let title = (fullPL["title"] as? String) ?? (pl["title"] as? String) ?? "Плейлист"
+            let finalSecret = (fullPL["secret_token"] as? String) ?? secretToken
+            let rawTracks = (fullPL["tracks"] as? [[String: Any]]) ?? []
+            let hydrated = await hydratePlaylistTracks(rawTracks: rawTracks, cid: cid, token: verifiedToken)
             if !hydrated.isEmpty {
-                newlyAddedCount += library.upsertSoundCloudPlaylist(name: title, tracks: hydrated)
+                updatedPlaylistNamesLower.insert(title.lowercased())
+                newlyAddedCount += library.upsertSoundCloudPlaylist(
+                    name: title,
+                    soundcloudPlaylistID: pid,
+                    secretToken: finalSecret,
+                    tracks: hydrated
+                )
+            }
+        }
+
+        // 2e. Auto-recover any legacy 5-track truncated public playlist from Dec 31 (e.g. "дота" if public!)
+        for existingPL in library.playlists {
+            guard existingPL.soundcloudPlaylistID == nil,
+                  !updatedPlaylistNamesLower.contains(existingPL.name.lowercased()),
+                  existingPL.trackIDs.count >= 2 && existingPL.trackIDs.count <= 5 else { continue }
+            let knownSCIDs = Set(library.tracks(in: existingPL).compactMap(\.soundcloudID))
+            guard knownSCIDs.count >= 2 else { continue }
+            let q = existingPL.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? existingPL.name
+            guard let searchURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/search/playlists?q=\(q)&limit=20&client_id=\(cid)")),
+                  let sData = try? await apiGet(url: searchURL, token: nil),
+                  let sJSON = try? JSONSerialization.jsonObject(with: sData) as? [String: Any],
+                  let candidates = sJSON["collection"] as? [[String: Any]] else { continue }
+
+            for cand in candidates {
+                guard let pid = cand["id"] as? Int else { continue }
+                let fullCand = await fetchFullPlaylistDict(pid: pid, fallbackDict: cand, secretToken: nil, token: verifiedToken, cid: cid)
+                let candTracks = (fullCand["tracks"] as? [[String: Any]]) ?? []
+                let candIDs = Set(candTracks.compactMap { $0["id"] as? Int })
+                if candIDs.intersection(knownSCIDs).count >= min(3, knownSCIDs.count) && candTracks.count > existingPL.trackIDs.count {
+                    let hydrated = await hydratePlaylistTracks(rawTracks: candTracks, cid: cid, token: verifiedToken)
+                    if hydrated.count > existingPL.trackIDs.count {
+                        newlyAddedCount += library.upsertSoundCloudPlaylist(
+                            name: existingPL.name,
+                            soundcloudPlaylistID: pid,
+                            secretToken: nil,
+                            tracks: hydrated
+                        )
+                    }
+                    break
+                }
             }
         }
 
         library.save()
         statusMessage = "Готово! Синхронизировано."
-        return newlyAddedCount
+        return (newlyAddedCount, likesMerge.reordered)
     }
 
-    private func hydratePlaylistTracks(rawTracks: [[String: Any]], cid: String) async -> [Track] {
+    private func fetchFullPlaylistDict(
+        pid: Int,
+        fallbackDict: [String: Any],
+        secretToken: String?,
+        token: String?,
+        cid: String
+    ) async -> [String: Any] {
+        let embedded = (fallbackDict["tracks"] as? [[String: Any]]) ?? []
+        let expectedCount = (fallbackDict["track_count"] as? Int) ?? 0
+        if !embedded.isEmpty && expectedCount > 0 && embedded.count >= expectedCount && embedded.count > 5 {
+            return fallbackDict
+        }
+
+        var urlStr = "https://api-v2.soundcloud.com/playlists/\(pid)?representation=full&client_id=\(cid)"
+        if let sec = secretToken, !sec.isEmpty {
+            let encSec = sec.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sec
+            urlStr += "&secret_token=\(encSec)"
+        }
+        guard let fullURL = URL(string: withCacheBuster(urlStr)) else { return fallbackDict }
+
+        if let validToken = token,
+           let authData = try? await strictOAuthGet(url: fullURL, token: validToken),
+           let authJSON = try? JSONSerialization.jsonObject(with: authData) as? [String: Any],
+           let fullTracks = authJSON["tracks"] as? [[String: Any]], !fullTracks.isEmpty {
+            return authJSON
+        }
+
+        if let pubData = try? await apiGet(url: fullURL, token: nil),
+           let pubJSON = try? JSONSerialization.jsonObject(with: pubData) as? [String: Any],
+           let fullTracks = pubJSON["tracks"] as? [[String: Any]], !fullTracks.isEmpty {
+            return pubJSON
+        }
+
+        return fallbackDict
+    }
+
+    private func hydratePlaylistTracks(rawTracks: [[String: Any]], cid: String, token: String? = nil) async -> [Track] {
         var parsedByID: [Int: Track] = [:]
         var orderedIDs: [Int] = []
         var missingIDs: [Int] = []
@@ -300,12 +493,12 @@ final class SoundCloudDownloader: ObservableObject {
             }
         }
 
-        let chunkSize = 40
+        let chunkSize = 35
         for start in stride(from: 0, to: missingIDs.count, by: chunkSize) {
             let chunk = Array(missingIDs[start..<min(missingIDs.count, start + chunkSize)])
             let idsParam = chunk.map(String.init).joined(separator: ",")
-            guard let url = URL(string: "https://api-v2.soundcloud.com/tracks?ids=\(idsParam)&client_id=\(cid)"),
-                  let data = try? await apiGet(url: url, token: nil),
+            guard let url = URL(string: withCacheBuster("https://api-v2.soundcloud.com/tracks?ids=\(idsParam)&client_id=\(cid)")),
+                  let data = try? await apiGet(url: url, token: token),
                   let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { continue }
             for dict in arr {
                 if let track = parseTrack(from: dict), let scID = track.soundcloudID {
@@ -583,27 +776,59 @@ final class SoundCloudDownloader: ObservableObject {
         }
     }
 
-    // MARK: - Download by Direct SoundCloud Track URL
+    // MARK: - Download Track OR Import Full Playlist by SoundCloud URL
 
     func downloadTrack(from urlString: String, library: LibraryStore) async throws {
-        guard let trackPageURL = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
-              trackPageURL.host?.contains("soundcloud.com") == true else {
+        let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let pageURL = URL(string: trimmedURL),
+              pageURL.host?.contains("soundcloud.com") == true else {
             throw SoundCloudDownloadError.invalidURL
         }
 
         isDownloading = true
         defer { isDownloading = false }
 
-        statusMessage = "Ищем трек..."
+        statusMessage = "Ищем в SoundCloud..."
         let cid = try await ensureClientID()
-        let encodedURL = trackPageURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trackPageURL.absoluteString
-        guard let resolveURL = URL(string: "https://api-v2.soundcloud.com/resolve?url=\(encodedURL)&client_id=\(cid)") else {
+        let activeToken = await resolveActiveToken(candidate: oauthToken)
+        let encodedURL = pageURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? pageURL.absoluteString
+        guard let resolveURL = URL(string: withCacheBuster("https://api-v2.soundcloud.com/resolve?url=\(encodedURL)&client_id=\(cid)")) else {
             throw SoundCloudDownloadError.invalidURL
         }
 
-        let resolveData = try await apiGet(url: resolveURL, token: nil)
-        guard let json = try JSONSerialization.jsonObject(with: resolveData) as? [String: Any],
-              let parsed = parseTrack(from: json) else {
+        let resolveData = try await apiGet(url: resolveURL, token: activeToken)
+        guard let json = try JSONSerialization.jsonObject(with: resolveData) as? [String: Any] else {
+            throw SoundCloudDownloadError.trackNotStreamable
+        }
+
+        // Support pasting full SoundCloud playlist links (including private secret links /s-xxxxx!)
+        if (json["kind"] as? String) == "playlist", let pid = json["id"] as? Int {
+            let secret = (json["secret_token"] as? String) ?? Self.extractSecretToken(from: trimmedURL)
+            statusMessage = "Загружаем все треки плейлиста..."
+            let fullPL = await fetchFullPlaylistDict(
+                pid: pid,
+                fallbackDict: json,
+                secretToken: secret,
+                token: activeToken,
+                cid: cid
+            )
+            let title = (fullPL["title"] as? String) ?? "Плейлист"
+            let rawTracks = (fullPL["tracks"] as? [[String: Any]]) ?? []
+            let hydrated = await hydratePlaylistTracks(rawTracks: rawTracks, cid: cid, token: activeToken)
+            guard !hydrated.isEmpty else {
+                throw SoundCloudDownloadError.trackNotStreamable
+            }
+            _ = library.upsertSoundCloudPlaylist(
+                name: title,
+                soundcloudPlaylistID: pid,
+                secretToken: secret,
+                tracks: hydrated
+            )
+            statusMessage = "Плейлист «\(title)» загружен (\(hydrated.count) треков)!"
+            return
+        }
+
+        guard let parsed = parseTrack(from: json) else {
             throw SoundCloudDownloadError.trackNotStreamable
         }
 
@@ -719,6 +944,32 @@ final class SoundCloudDownloader: ObservableObject {
         if let sub = json["sub"] as? String {
             let digits = sub.components(separatedBy: ":").last ?? sub
             if let uid = Int(digits), uid > 0 { return uid }
+        }
+        return nil
+    }
+
+    private nonisolated static func isJWTExpired(_ token: String) -> Bool {
+        let parts = token.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: ".")
+        guard parts.count >= 2 else { return false }
+        var base64 = parts[1]
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = base64.count % 4
+        if rem > 0 {
+            base64 += String(repeating: "=", count: 4 - rem)
+        }
+        guard let payloadData = Data(base64Encoded: base64),
+              let json = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
+              let exp = (json["exp"] as? Double) ?? (json["exp"] as? Int).map(Double.init) else {
+            return false
+        }
+        return Date().timeIntervalSince1970 >= (exp - 30)
+    }
+
+    private nonisolated static func extractSecretToken(from raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if let range = raw.range(of: #"s-[A-Za-z0-9]+"#, options: .regularExpression) {
+            return String(raw[range])
         }
         return nil
     }

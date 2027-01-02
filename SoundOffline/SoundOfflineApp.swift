@@ -34,6 +34,11 @@ struct SoundOfflineApp: App {
                 .onAppear {
                     player.libraryStore = library
                     player.soundCloud = soundcloud
+                    if soundcloud.isLoggedIn {
+                        Task {
+                            await soundcloud.refreshLibrary(library: library)
+                        }
+                    }
                 }
         }
     }

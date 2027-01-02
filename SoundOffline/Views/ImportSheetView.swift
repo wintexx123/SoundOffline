@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 struct ImportSheetView: View {
     @EnvironmentObject var library: LibraryStore
-    @StateObject private var downloader = SoundCloudDownloader()
+    @EnvironmentObject var downloader: SoundCloudDownloader
     @Environment(\.dismiss) private var dismiss
 
     @State private var showFileImporter = false
@@ -84,14 +84,14 @@ struct ImportSheetView: View {
                             .cornerRadius(10)
                         }
 
-                        // Section 2: Direct SoundCloud Link
+                        // Section 2: Direct SoundCloud Track OR Full Playlist Link
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("ПО ССЫЛКЕ SOUNDCLOUD (НУЖЕН ИНТЕРНЕТ)")
+                            Text("ПО ССЫЛКЕ НА ТРЕК ИЛИ ПЛЕЙЛИСТ SOUNDCLOUD")
                                 .font(.system(size: 12, weight: .bold))
                                 .foregroundColor(SCTheme.textSecondary)
 
                             VStack(spacing: 12) {
-                                TextField("https://soundcloud.com/artist/track", text: $scURL)
+                                TextField("https://soundcloud.com/... (трек или плейлист)", text: $scURL)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .padding(12)
@@ -119,7 +119,7 @@ struct ImportSheetView: View {
                                         } else {
                                             Image(systemName: "arrow.down.circle.fill")
                                         }
-                                        Text(downloader.isDownloading ? downloader.statusMessage : "Скачать в оффлайн")
+                                        Text(downloader.isDownloading ? downloader.statusMessage : "Загрузить трек или весь плейлист")
                                             .fontWeight(.semibold)
                                     }
                                     .frame(maxWidth: .infinity)
